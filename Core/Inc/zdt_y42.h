@@ -62,6 +62,8 @@ HAL_StatusTypeDef Y42_SendEnableOn(UART_HandleTypeDef *uart, uint8_t address,
                                    uint8_t enable, uint8_t sync);
 HAL_StatusTypeDef Y42_SendStopOn(UART_HandleTypeDef *uart, uint8_t address,
                                  uint8_t sync);
+/* Broadcast the trigger for previously queued synchronous moves. */
+HAL_StatusTypeDef Y42_SendSyncStartOn(UART_HandleTypeDef *uart);
 HAL_StatusTypeDef Y42_SendSpeedEmmOn(UART_HandleTypeDef *uart,
                                      uint8_t address, uint8_t direction,
                                      uint16_t speed_rpm,

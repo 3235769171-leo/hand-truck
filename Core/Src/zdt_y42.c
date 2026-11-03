@@ -526,6 +526,24 @@ HAL_StatusTypeDef Y42_SendSpeedEmmOn(UART_HandleTypeDef *uart,
                           Y42_ACK_TIMEOUT);
 }
 
+HAL_StatusTypeDef Y42_SendSyncStartOn(UART_HandleTypeDef *uart)
+{
+  const uint8_t frame[] = {0x00U, 0xFFU, 0x66U, Y42_FIXED_TAIL};
+  HAL_StatusTypeDef status;
+
+  if ((uart != &huart2) && (uart != &huart3))
+  {
+    return HAL_ERROR;
+  }
+
+  /* Broadcast has no per-device acknowledgement. */
+  Y42_LockUart(uart);
+  status = HAL_UART_Transmit(uart, (uint8_t *)frame, sizeof(frame),
+                             Y42_UART_TIMEOUT);
+  Y42_UnlockUart(uart);
+  return status;
+}
+
 HAL_StatusTypeDef Y42_SendPositionEmmOn(UART_HandleTypeDef *uart,
                                         uint8_t address, uint8_t direction,
                                         uint16_t speed_rpm,

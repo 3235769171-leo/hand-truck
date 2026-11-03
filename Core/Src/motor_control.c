@@ -389,6 +389,15 @@ HAL_StatusTypeDef Motor_UART_Stop(MotorId_t motor, uint8_t sync)
   return (status == HAL_OK) ? Y42_SendStopOn(uart, address, sync) : status;
 }
 
+HAL_StatusTypeDef Motor_UART_StartSyncedBus(MotorId_t motor)
+{
+  UART_HandleTypeDef *uart;
+  uint8_t address;
+  HAL_StatusTypeDef status = Motor_GetUartTarget(motor, &uart, &address);
+
+  return (status == HAL_OK) ? Y42_SendSyncStartOn(uart) : status;
+}
+
 HAL_StatusTypeDef Motor_PulseMove(MotorId_t motor, uint8_t direction_level,
                                   uint32_t pulse_count, uint32_t pulse_hz)
 {

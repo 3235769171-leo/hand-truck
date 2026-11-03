@@ -2,6 +2,7 @@
 #include "main.h"
 #include "st7735.h"
 #include "jc014.h"
+#include "motor_control.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include <stdio.h>
@@ -10,8 +11,19 @@
 #define KEY_SCAN_PERIOD_MS   10U
 #define KEY_DEBOUNCE_SAMPLES 3U
 
+/* K1 UART bench test: protocol direction, not a vehicle travel direction. */
+#define KEY1_MOTOR_DIRECTION  0U
+#define KEY1_MOTOR_SPEED_RPM  10U
+#define KEY1_MOTOR_ACCEL      10U
+#define KEY1_MOTOR_RUN_MS     2000U
+#define MOTOR_TEST_TASK_PRIORITY (tskIDLE_PRIORITY + 2U)
+
 QueueHandle_t g_key_event_queue = NULL;
 static QueueHandle_t oled_payload_queue;
+static TaskHandle_t motor_test_task;
+static volatile uint8_t motor_test_busy;
+
+static void StartMotorUartTestTask(void *argument);
 
 static GPIO_TypeDef *const key_ports[4] =
 {
@@ -22,6 +34,71 @@ static const uint16_t key_pins[4] = {K1_Pin, K2_Pin, K3_Pin, K4_Pin};
 static uint8_t KeyIsPressed(uint8_t index)
 {
   return (HAL_GPIO_ReadPin(key_ports[index], key_pins[index]) == GPIO_PIN_RESET) ? 1U : 0U;
+}
+
+static void RequestChassisUartTest(void)
+{
+  /* Claim the request before waking the task; active tests never queue presses. */
+  taskENTER_CRITICAL();
+  if (motor_test_busy != 0U)
+  {
+    taskEXIT_CRITICAL();
+    return;
+  }
+  motor_test_busy = 1U;
+  taskEXIT_CRITICAL();
+  (void)xTaskNotifyGive(motor_test_task);
+}
+
+static void StartMotorUartTestTask(void *argument)
+{
+  uint8_t motor;
+  uint8_t direction;
+  HAL_StatusTypeDef status;
+
+  (void)argument;
+  for (;;)
+  {
+    (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    for (motor = MOTOR_ID_1; motor <= MOTOR_ID_4; motor++)
+    {
+      status = Motor_UART_Enable((MotorId_t)motor, 1U, 0U);
+      if (status != HAL_OK)
+      {
+        goto stop_motors;
+      }
+    }
+
+    /* All four routes share USART3. Load every target before the broadcast. */
+    for (motor = MOTOR_ID_1; motor <= MOTOR_ID_4; motor++)
+    {
+      direction = (motor == MOTOR_ID_2) ?
+                  (KEY1_MOTOR_DIRECTION ^ 1U) : KEY1_MOTOR_DIRECTION;
+      status = Motor_UART_SetSpeed((MotorId_t)motor, direction,
+                                   KEY1_MOTOR_SPEED_RPM, KEY1_MOTOR_ACCEL, 1U);
+      if (status != HAL_OK)
+      {
+        goto stop_motors;
+      }
+    }
+
+    status = Motor_UART_StartSyncedBus(MOTOR_ID_1);
+    if (status == HAL_OK)
+    {
+      vTaskDelay(pdMS_TO_TICKS(KEY1_MOTOR_RUN_MS));
+    }
+
+stop_motors:
+    /* Also stop after a partial setup or a failed trigger. */
+    for (motor = MOTOR_ID_1; motor <= MOTOR_ID_4; motor++)
+    {
+      (void)Motor_UART_Stop((MotorId_t)motor, 0U);
+    }
+    taskENTER_CRITICAL();
+    motor_test_busy = 0U;
+    taskEXIT_CRITICAL();
+  }
 }
 
 static void DrawKeyLine(uint8_t key, uint8_t pressed, uint32_t count)
@@ -134,6 +211,9 @@ void TaskBasis_Init(void)
   oled_payload_queue = xQueueCreate(1U,
                                     JC014_QR_PAYLOAD_MAX_BYTES + 1U);
   configASSERT(oled_payload_queue != NULL);
+  configASSERT(xTaskCreate(StartMotorUartTestTask, "motor_uart", 256U, NULL,
+                           MOTOR_TEST_TASK_PRIORITY,
+                           &motor_test_task) == pdPASS);
 }
 
 void TaskBasis_PublishPayload(const char *payload)
@@ -157,7 +237,7 @@ void StartOledTask(void *argument)
   ST7735_FillScreen(ST7735_BLACK);
   ST7735_DrawString(4U, 4U, "HAND TRUCK", ST7735_WHITE,
                     ST7735_BLACK, 1U);
-  ST7735_DrawString(4U, 20U, "KEY TEST ONLY", ST7735_CYAN,
+  ST7735_DrawString(4U, 20U, "K1: UART MOTOR TEST", ST7735_CYAN,
                     ST7735_BLACK, 1U);
   for (key = 1U; key <= 4U; key++)
   {
@@ -244,6 +324,10 @@ void StartKeyTask(void *argument)
         if ((key_armed != 0U) && (stable_state[index] != 0U))
         {
           press_count[index]++;
+          if (index == 0U)
+          {
+            RequestChassisUartTest();
+          }
         }
         if (key_armed != 0U)
         {

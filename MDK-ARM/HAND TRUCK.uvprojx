@@ -440,6 +440,36 @@
               <FilePath>../Core/Src/task_basis.c</FilePath>
             </File>
             <File>
+              <FileName>wt61.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/wt61.c</FilePath>
+            </File>
+            <File>
+              <FileName>chassis_kinematics.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/chassis_kinematics.c</FilePath>
+            </File>
+            <File>
+              <FileName>chassis_control.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/chassis_control.c</FilePath>
+            </File>
+            <File>
+              <FileName>mech_control.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/mech_control.c</FilePath>
+            </File>
+            <File>
+              <FileName>vision_uart.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/vision_uart.c</FilePath>
+            </File>
+            <File>
+              <FileName>servo.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/servo.c</FilePath>
+            </File>
+            <File>
               <FileName>motor_control.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/motor_control.c</FilePath>

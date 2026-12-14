@@ -261,7 +261,8 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
   /* USER CODE BEGIN UART5_MspInit 1 */
-
+    HAL_NVIC_SetPriority(UART5_IRQn, 6U, 0U);
+    HAL_NVIC_EnableIRQ(UART5_IRQn);
   /* USER CODE END UART5_MspInit 1 */
   }
   else if(uartHandle->Instance==USART1)
@@ -403,7 +404,7 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
     HAL_GPIO_DeInit(GPIOD, GPIO_PIN_2);
 
   /* USER CODE BEGIN UART5_MspDeInit 1 */
-
+    HAL_NVIC_DisableIRQ(UART5_IRQn);
   /* USER CODE END UART5_MspDeInit 1 */
   }
   else if(uartHandle->Instance==USART1)

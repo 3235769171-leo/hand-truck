@@ -1,0 +1,816 @@
+#include "mech_control.h"
+#include "motor_control.h"
+#include "zdt_y42.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+
+#define MECH_EMM_MODE_ABSOLUTE  1U
+#define MECH_POLL_INTERVAL_MS   20U
+#define MECH_STATUS_TIMEOUT_MS  25U
+#define MECH_POS_EPSILON        0.05f
+
+static const MotorId_t mech_motors[MECH_AXIS_COUNT] =
+{
+  MOTOR_ID_5, /* Pan */
+  MOTOR_ID_6, /* Lift */
+  MOTOR_ID_7  /* Horizontal extension */
+};
+
+static uint8_t Mech_IsConfigValid(const MechConfig_t *config)
+{
+  uint8_t i;
+
+  if (config == NULL)
+  {
+    return 0U;
+  }
+  if (!isfinite(config->pulses_per_rev) || (config->pulses_per_rev <= 0.0f) ||
+      !isfinite(config->pan_gear_ratio) || (config->pan_gear_ratio <= 0.0f) ||
+      !isfinite(config->lift_mm_per_rev) || (config->lift_mm_per_rev <= 0.0f) ||
+      !isfinite(config->ext_mm_per_rev) || (config->ext_mm_per_rev <= 0.0f) ||
+      !isfinite(config->pan_min_deg) || !isfinite(config->pan_max_deg) ||
+      (config->pan_min_deg > 0.0f) || (config->pan_max_deg < 0.0f) ||
+      !isfinite(config->lift_min_mm) || !isfinite(config->lift_max_mm) ||
+      (config->lift_min_mm < 0.0f) ||
+      (config->lift_max_mm <= config->lift_min_mm) ||
+      !isfinite(config->ext_max_mm) || (config->ext_max_mm <= 0.0f) ||
+      !isfinite(config->safe_turn_lift_mm) ||
+      (config->safe_turn_lift_mm < config->lift_min_mm) ||
+      (config->safe_turn_lift_mm > config->lift_max_mm) ||
+      !isfinite(config->safe_retract_ext_mm) ||
+      (config->safe_retract_ext_mm < 0.0f) ||
+      !isfinite(config->safe_turn_ext_mm) ||
+      (config->safe_turn_ext_mm < config->safe_retract_ext_mm) ||
+      (config->safe_turn_ext_mm > config->ext_max_mm) ||
+      !isfinite(config->pan_turn_deadband_deg) ||
+      (config->pan_turn_deadband_deg < 0.0f) ||
+      !isfinite(config->rear_zone_abs_deg) ||
+      (config->rear_zone_abs_deg < 0.0f) ||
+      !isfinite(config->rear_min_lift_mm) ||
+      (config->rear_min_lift_mm < config->lift_min_mm) ||
+      (config->rear_min_lift_mm > config->lift_max_mm))
+  {
+    return 0U;
+  }
+  for (i = 0U; i < MECH_AXIS_COUNT; i++)
+  {
+    if ((config->speed_rpm[i] == 0U) || (config->accel[i] == 0U))
+    {
+      return 0U;
+    }
+  }
+  return 1U;
+}
+
+static MechStatus_t Mech_CheckPoseLimits(const MechConfig_t *config,
+                                         const MechPose_t *pose)
+{
+  if ((pose == NULL) || !isfinite(pose->pan_deg) ||
+      !isfinite(pose->lift_mm) || !isfinite(pose->ext_mm))
+  {
+    return MECH_ERR_INVALID_ARG;
+  }
+  if ((pose->pan_deg < config->pan_min_deg) ||
+      (pose->pan_deg > config->pan_max_deg) ||
+      (pose->lift_mm < config->lift_min_mm) ||
+      (pose->lift_mm > config->lift_max_mm) ||
+      (pose->ext_mm < MECH_EXT_MIN_MM) ||
+      (pose->ext_mm > config->ext_max_mm))
+  {
+    return MECH_ERR_OUT_OF_RANGE;
+  }
+  if ((fabsf(pose->pan_deg) >= config->rear_zone_abs_deg) &&
+      (pose->lift_mm < config->rear_min_lift_mm))
+  {
+    return MECH_ERR_REAR_LOW_COLLISION;
+  }
+  return MECH_OK;
+}
+
+void Mech_GetDefaultConfig(MechConfig_t *config)
+{
+  if (config == NULL)
+  {
+    return;
+  }
+  config->pulses_per_rev = MECH_DEFAULT_PULSES_PER_REV;
+  config->pan_gear_ratio = MECH_DEFAULT_PAN_GEAR_RATIO;
+  config->lift_mm_per_rev = MECH_DEFAULT_LIFT_MM_PER_REV;
+  config->ext_mm_per_rev = MECH_DEFAULT_EXT_MM_PER_REV;
+  config->pan_min_deg = MECH_PAN_MIN_DEG;
+  config->pan_max_deg = MECH_PAN_MAX_DEG;
+  config->lift_min_mm = MECH_LIFT_MIN_MM;
+  config->lift_max_mm = MECH_LIFT_MAX_MM;
+  config->ext_max_mm = MECH_EXT_MAX_MM;
+  config->safe_turn_lift_mm = MECH_SAFE_TURN_LIFT_MM;
+  config->safe_retract_ext_mm = MECH_SAFE_RETRACT_EXT_MM;
+  config->safe_turn_ext_mm = MECH_SAFE_TURN_EXT_MM;
+  config->pan_turn_deadband_deg = MECH_PAN_TURN_DEADBAND_DEG;
+  config->rear_zone_abs_deg = MECH_REAR_ZONE_ABS_DEG;
+  config->rear_min_lift_mm = MECH_REAR_MIN_LIFT_MM;
+  config->speed_rpm[0] = MECH_DEFAULT_PAN_SPEED_RPM;
+  config->speed_rpm[1] = MECH_DEFAULT_LIFT_SPEED_RPM;
+  config->speed_rpm[2] = MECH_DEFAULT_EXT_SPEED_RPM;
+  config->accel[0] = MECH_DEFAULT_PAN_ACCEL;
+  config->accel[1] = MECH_DEFAULT_LIFT_ACCEL;
+  config->accel[2] = MECH_DEFAULT_EXT_ACCEL;
+}
+
+MechStatus_t Mech_PoseToStep(const MechConfig_t *config,
+                             const MechPose_t *pose,
+                             MechStep_t *step)
+{
+  float pulses_per_deg;
+  float drop_from_top_mm;
+  uint32_t pan_pulses;
+  MechStatus_t status;
+
+  if (step != NULL)
+  {
+    (void)memset(step, 0, sizeof(*step));
+  }
+  if (!Mech_IsConfigValid(config) || (step == NULL))
+  {
+    return MECH_ERR_INVALID_ARG;
+  }
+  status = Mech_CheckPoseLimits(config, pose);
+  if (status != MECH_OK)
+  {
+    return status;
+  }
+
+  pulses_per_deg = (config->pulses_per_rev * config->pan_gear_ratio) / 360.0f;
+  pan_pulses = (uint32_t)(fabsf(pose->pan_deg) * pulses_per_deg + 0.5f);
+
+  step->pose = *pose;
+  /* M5: +pan_deg (CCW/left) is dir 1; -pan_deg (CW/right) is dir 0. */
+  step->pulses[0] = pan_pulses;
+  step->dir[0] = ((pan_pulses == 0U) || (pose->pan_deg >= 0.0f)) ? 1U : 0U;
+
+  /* M6: Zero is at TOP (lift_max_mm); lowering uses calibrated dir 0. */
+  drop_from_top_mm = config->lift_max_mm - pose->lift_mm;
+  step->pulses[1] = (uint32_t)((drop_from_top_mm * config->pulses_per_rev) /
+                               config->lift_mm_per_rev + 0.5f);
+  step->dir[1] = 0U;
+
+  /* M7: Zero is fully retracted (0 mm); extending uses calibrated dir 1. */
+  step->pulses[2] = (uint32_t)((pose->ext_mm * config->pulses_per_rev) /
+                               config->ext_mm_per_rev + 0.5f);
+  step->dir[2] = 1U;
+  return MECH_OK;
+}
+
+MechStatus_t Mech_PlanSafeMove(const MechConfig_t *config,
+                               const MechPose_t *current,
+                               const MechPose_t *target,
+                               uint8_t lidar_retracted,
+                               MechPlan_t *plan)
+{
+  MechStatus_t status;
+  float pan_delta;
+
+  if (plan != NULL)
+  {
+    (void)memset(plan, 0, sizeof(*plan));
+  }
+  if (!Mech_IsConfigValid(config) || (current == NULL) || (plan == NULL))
+  {
+    return MECH_ERR_INVALID_ARG;
+  }
+  if (!isfinite(current->pan_deg) || !isfinite(current->lift_mm) ||
+      !isfinite(current->ext_mm) ||
+      (current->pan_deg < config->pan_min_deg) ||
+      (current->pan_deg > config->pan_max_deg) ||
+      (current->lift_mm < config->lift_min_mm) ||
+      (current->lift_mm > config->lift_max_mm) ||
+      (current->ext_mm < MECH_EXT_MIN_MM) ||
+      (current->ext_mm > config->ext_max_mm))
+  {
+    return MECH_ERR_OUT_OF_RANGE;
+  }
+  status = Mech_CheckPoseLimits(config, target);
+  if (status != MECH_OK)
+  {
+    return status;
+  }
+
+  pan_delta = fabsf(target->pan_deg - current->pan_deg);
+  if ((pan_delta > config->pan_turn_deadband_deg) ||
+      (fabsf(target->pan_deg) >= config->rear_zone_abs_deg))
+  {
+    if (lidar_retracted == 0U)
+    {
+      return MECH_ERR_LIDAR_EXTENDED;
+    }
+  }
+
+  if (pan_delta <= config->pan_turn_deadband_deg)
+  {
+    status = Mech_PoseToStep(config, target, &plan->steps[0]);
+    if (status == MECH_OK)
+    {
+      plan->step_count = 1U;
+    }
+    return status;
+  }
+
+  {
+    float safe_lift = current->lift_mm;
+    float turn_ext;
+    uint8_t count = 0U;
+    MechPose_t waypoint;
+
+    if (target->lift_mm > safe_lift)
+    {
+      safe_lift = target->lift_mm;
+    }
+    if (config->safe_turn_lift_mm > safe_lift)
+    {
+      safe_lift = config->safe_turn_lift_mm;
+    }
+
+    /*
+     * Allow M7 to move directly to target.ext_mm while M6 rises whenever
+     * target.ext_mm is within safe_turn_ext_mm; otherwise retract to
+     * safe_retract_ext_mm before rotating pan.
+     */
+    if (target->ext_mm <= config->safe_turn_ext_mm)
+    {
+      turn_ext = target->ext_mm;
+    }
+    else if (current->ext_mm > config->safe_turn_ext_mm)
+    {
+      turn_ext = config->safe_retract_ext_mm;
+    }
+    else
+    {
+      turn_ext = current->ext_mm;
+    }
+
+    if ((current->ext_mm > config->safe_turn_ext_mm) ||
+        (current->lift_mm < config->safe_turn_lift_mm) ||
+        (fabsf(turn_ext - current->ext_mm) > MECH_POS_EPSILON))
+    {
+      waypoint.pan_deg = current->pan_deg;
+      waypoint.lift_mm = safe_lift;
+      waypoint.ext_mm = turn_ext;
+      status = Mech_PoseToStep(config, &waypoint, &plan->steps[count++]);
+      if (status != MECH_OK)
+      {
+        return status;
+      }
+    }
+
+    waypoint.pan_deg = target->pan_deg;
+    waypoint.lift_mm = safe_lift;
+    waypoint.ext_mm = turn_ext;
+    status = Mech_PoseToStep(config, &waypoint, &plan->steps[count++]);
+    if (status != MECH_OK)
+    {
+      return status;
+    }
+
+    if ((fabsf(target->lift_mm - safe_lift) > MECH_POS_EPSILON) ||
+        (fabsf(target->ext_mm - turn_ext) > MECH_POS_EPSILON))
+    {
+      status = Mech_PoseToStep(config, target, &plan->steps[count++]);
+      if (status != MECH_OK)
+      {
+        return status;
+      }
+    }
+
+    plan->step_count = count;
+  }
+  return MECH_OK;
+}
+
+void Mech_Init(MechController_t *ctrl)
+{
+  if (ctrl == NULL)
+  {
+    return;
+  }
+  (void)memset(ctrl, 0, sizeof(*ctrl));
+  Mech_GetDefaultConfig(&ctrl->config);
+  ctrl->current.lift_mm = ctrl->config.lift_max_mm;
+  ctrl->lidar_retracted = 1U;
+}
+
+void Mech_SetLidarRetracted(MechController_t *ctrl, uint8_t retracted)
+{
+  if (ctrl != NULL)
+  {
+    ctrl->lidar_retracted = retracted ? 1U : 0U;
+  }
+}
+
+void Mech_RequestAbort(MechController_t *ctrl)
+{
+  if (ctrl != NULL)
+  {
+    ctrl->abort_requested = 1U;
+  }
+}
+
+MechStatus_t Mech_EmergencyStop(MechController_t *ctrl)
+{
+  uint8_t i;
+  MechStatus_t result = MECH_OK;
+
+  if (ctrl != NULL)
+  {
+    ctrl->homed = 0U;
+  }
+  /* Hold torque enabled (0xFE stop, never disable) so M6 belt will not drop. */
+  for (i = 0U; i < MECH_AXIS_COUNT; i++)
+  {
+    if (Motor_UART_Stop(mech_motors[i], 0U) != HAL_OK)
+    {
+      result = MECH_ERR_UART;
+    }
+  }
+  return result;
+}
+
+MechStatus_t Mech_ZeroHereAndEnable(MechController_t *ctrl)
+{
+  uint8_t i;
+
+  if (ctrl == NULL)
+  {
+    return MECH_ERR_INVALID_ARG;
+  }
+  ctrl->homed = 0U;
+  ctrl->abort_requested = 0U;
+  ctrl->fault_motor = 0U;
+  ctrl->fault_flags = 0U;
+  for (i = 0U; i < MECH_AXIS_COUNT; i++)
+  {
+    if (Motor_UART_ZeroPosition(mech_motors[i]) != HAL_OK)
+    {
+      ctrl->fault_motor = (uint8_t)mech_motors[i];
+      return MECH_ERR_UART;
+    }
+    if (Motor_UART_Enable(mech_motors[i], 1U, 0U) != HAL_OK)
+    {
+      ctrl->fault_motor = (uint8_t)mech_motors[i];
+      (void)Mech_EmergencyStop(ctrl);
+      return MECH_ERR_UART;
+    }
+    ctrl->last_pulses[i] = 0U;
+  }
+  ctrl->last_dir[0] = 1U;
+  ctrl->last_dir[1] = 0U;
+  ctrl->last_dir[2] = 1U;
+  ctrl->current.pan_deg = 0.0f;
+  ctrl->current.lift_mm = ctrl->config.lift_max_mm;
+  ctrl->current.ext_mm = 0.0f;
+  ctrl->homed = 1U;
+  return MECH_OK;
+}
+
+MechStatus_t Mech_SavePanZeroOrigin(MechController_t *ctrl)
+{
+  MechStatus_t status;
+
+  if (ctrl == NULL)
+  {
+    return MECH_ERR_INVALID_ARG;
+  }
+  /* First lock M6/M7 at top/retracted and enable M5 so nothing drifts. */
+  status = Mech_ZeroHereAndEnable(ctrl);
+  if (status != MECH_OK)
+  {
+    return status;
+  }
+  if (Motor_UART_SetZeroOrigin(MOTOR_ID_5, 1U) != HAL_OK)
+  {
+    ctrl->fault_motor = (uint8_t)MOTOR_ID_5;
+    return MECH_ERR_UART;
+  }
+  if (Motor_UART_ZeroPosition(MOTOR_ID_5) != HAL_OK)
+  {
+    ctrl->fault_motor = (uint8_t)MOTOR_ID_5;
+    return MECH_ERR_UART;
+  }
+  return MECH_OK;
+}
+
+MechStatus_t Mech_HomePanAndZeroAll(MechController_t *ctrl,
+                                    uint32_t home_timeout_ms)
+{
+  uint8_t i;
+  uint32_t waited_ms = 0U;
+
+  if (ctrl == NULL)
+  {
+    return MECH_ERR_INVALID_ARG;
+  }
+  ctrl->homed = 0U;
+  ctrl->abort_requested = 0U;
+  ctrl->fault_motor = 0U;
+  ctrl->fault_flags = 0U;
+
+  /* 1. Lock M6 (top) and M7 (retracted) first so the user can let go safely. */
+  for (i = 1U; i < MECH_AXIS_COUNT; i++)
+  {
+    if (Motor_UART_ZeroPosition(mech_motors[i]) != HAL_OK)
+    {
+      ctrl->fault_motor = (uint8_t)mech_motors[i];
+      return MECH_ERR_UART;
+    }
+    if (Motor_UART_Enable(mech_motors[i], 1U, 0U) != HAL_OK)
+    {
+      ctrl->fault_motor = (uint8_t)mech_motors[i];
+      (void)Mech_EmergencyStop(ctrl);
+      return MECH_ERR_UART;
+    }
+    ctrl->last_pulses[i] = 0U;
+  }
+
+  /* 2. Enable M5 and trigger single-turn nearest homing (0x9A, mode = 0). */
+  if (Motor_UART_Enable(MOTOR_ID_5, 1U, 0U) != HAL_OK)
+  {
+    ctrl->fault_motor = (uint8_t)MOTOR_ID_5;
+    (void)Mech_EmergencyStop(ctrl);
+    return MECH_ERR_UART;
+  }
+  if (Motor_UART_Home(MOTOR_ID_5, 0U, 0U) != HAL_OK)
+  {
+    ctrl->fault_motor = (uint8_t)MOTOR_ID_5;
+    (void)Mech_EmergencyStop(ctrl);
+    return MECH_ERR_UART;
+  }
+
+  /* 3. Wait for M5 single-turn homing to complete and shaft to settle. */
+  vTaskDelay(pdMS_TO_TICKS(50U));
+  waited_ms = 50U;
+  for (;;)
+  {
+    uint8_t home_flags = 0U;
+    uint8_t motor_flags = 0U;
+
+    if (ctrl->abort_requested != 0U)
+    {
+      ctrl->abort_requested = 0U;
+      (void)Mech_EmergencyStop(ctrl);
+      return MECH_ERR_ABORTED;
+    }
+    if (Motor_UART_ReadHomeStatus(MOTOR_ID_5, &home_flags,
+                                  MECH_STATUS_TIMEOUT_MS) != HAL_OK)
+    {
+      ctrl->fault_motor = (uint8_t)MOTOR_ID_5;
+      (void)Mech_EmergencyStop(ctrl);
+      return MECH_ERR_UART;
+    }
+    if (Motor_UART_ReadStatus(MOTOR_ID_5, &motor_flags,
+                              MECH_STATUS_TIMEOUT_MS) != HAL_OK)
+    {
+      ctrl->fault_motor = (uint8_t)MOTOR_ID_5;
+      (void)Mech_EmergencyStop(ctrl);
+      return MECH_ERR_UART;
+    }
+    if ((motor_flags & Y42_STATUS_STALL_PROTECT) != 0U)
+    {
+      ctrl->fault_motor = (uint8_t)MOTOR_ID_5;
+      ctrl->fault_flags = motor_flags;
+      (void)Mech_EmergencyStop(ctrl);
+      return MECH_ERR_MOTOR_STALL;
+    }
+    if (((home_flags & Y42_HOME_BUSY_OR_FAIL) == 0U) &&
+        ((motor_flags & Y42_STATUS_IN_POSITION) != 0U))
+    {
+      break;
+    }
+    if (waited_ms >= home_timeout_ms)
+    {
+      ctrl->fault_motor = (uint8_t)MOTOR_ID_5;
+      ctrl->fault_flags = home_flags;
+      (void)Mech_EmergencyStop(ctrl);
+      return MECH_ERR_TIMEOUT;
+    }
+    vTaskDelay(pdMS_TO_TICKS(30U));
+    waited_ms += 30U;
+  }
+
+  if (Motor_UART_ZeroPosition(MOTOR_ID_5) != HAL_OK)
+  {
+    ctrl->fault_motor = (uint8_t)MOTOR_ID_5;
+    (void)Mech_EmergencyStop(ctrl);
+    return MECH_ERR_UART;
+  }
+  ctrl->last_pulses[0] = 0U;
+  ctrl->last_dir[0] = 1U;
+  ctrl->last_dir[1] = 0U;
+  ctrl->last_dir[2] = 1U;
+  ctrl->current.pan_deg = 0.0f;
+  ctrl->current.lift_mm = ctrl->config.lift_max_mm;
+  ctrl->current.ext_mm = 0.0f;
+  ctrl->homed = 1U;
+  return MECH_OK;
+}
+
+static MechStatus_t Mech_ExecuteStep(MechController_t *ctrl,
+                                     const MechStep_t *step,
+                                     uint32_t timeout_ms)
+{
+  uint8_t i;
+  uint8_t moving_mask = 0U;
+  uint32_t waited_ms = 0U;
+
+  if (ctrl->abort_requested != 0U)
+  {
+    ctrl->abort_requested = 0U;
+    (void)Mech_EmergencyStop(ctrl);
+    return MECH_ERR_ABORTED;
+  }
+
+  for (i = 0U; i < MECH_AXIS_COUNT; i++)
+  {
+    if ((step->pulses[i] != ctrl->last_pulses[i]) ||
+        ((step->pulses[i] != 0U) && (step->dir[i] != ctrl->last_dir[i])))
+    {
+      if (Motor_UART_MovePulses(mech_motors[i], step->dir[i],
+                                ctrl->config.speed_rpm[i],
+                                ctrl->config.accel[i],
+                                step->pulses[i],
+                                MECH_EMM_MODE_ABSOLUTE, 0U) != HAL_OK)
+      {
+        ctrl->fault_motor = (uint8_t)mech_motors[i];
+        (void)Mech_EmergencyStop(ctrl);
+        return MECH_ERR_UART;
+      }
+      ctrl->last_dir[i] = step->dir[i];
+      ctrl->last_pulses[i] = step->pulses[i];
+      moving_mask |= (uint8_t)(1U << i);
+    }
+  }
+
+  if (moving_mask == 0U)
+  {
+    ctrl->current = step->pose;
+    return MECH_OK;
+  }
+
+  for (;;)
+  {
+    uint8_t all_arrived = 1U;
+    uint8_t pending_motor = 0U;
+    uint8_t pending_flags = 0U;
+
+    vTaskDelay(pdMS_TO_TICKS(MECH_POLL_INTERVAL_MS));
+    waited_ms += MECH_POLL_INTERVAL_MS;
+
+    if (ctrl->abort_requested != 0U)
+    {
+      ctrl->abort_requested = 0U;
+      (void)Mech_EmergencyStop(ctrl);
+      return MECH_ERR_ABORTED;
+    }
+
+    for (i = 0U; i < MECH_AXIS_COUNT; i++)
+    {
+      uint8_t flags = 0U;
+      if ((moving_mask & (uint8_t)(1U << i)) == 0U)
+      {
+        continue;
+      }
+      if (Motor_UART_ReadStatus(mech_motors[i], &flags,
+                                MECH_STATUS_TIMEOUT_MS) != HAL_OK)
+      {
+        ctrl->fault_motor = (uint8_t)mech_motors[i];
+        (void)Mech_EmergencyStop(ctrl);
+        return MECH_ERR_UART;
+      }
+      /* Check bit3 (Cgp_TF stall protection) so brief load lag won't abort. */
+      if ((flags & Y42_STATUS_STALL_PROTECT) != 0U)
+      {
+        ctrl->fault_motor = (uint8_t)mech_motors[i];
+        ctrl->fault_flags = flags;
+        (void)Mech_EmergencyStop(ctrl);
+        return MECH_ERR_MOTOR_STALL;
+      }
+      if ((flags & Y42_STATUS_IN_POSITION) == 0U)
+      {
+        all_arrived = 0U;
+        if (pending_motor == 0U)
+        {
+          pending_motor = (uint8_t)mech_motors[i];
+          pending_flags = flags;
+        }
+      }
+    }
+    if (all_arrived != 0U)
+    {
+      ctrl->current = step->pose;
+      return MECH_OK;
+    }
+    if (waited_ms >= timeout_ms)
+    {
+      ctrl->fault_motor = pending_motor;
+      ctrl->fault_flags = pending_flags;
+      (void)Mech_EmergencyStop(ctrl);
+      return MECH_ERR_TIMEOUT;
+    }
+  }
+}
+
+MechStatus_t Mech_MoveToSafe(MechController_t *ctrl, const MechPose_t *target,
+                             uint32_t step_timeout_ms)
+{
+  MechPlan_t plan;
+  MechStatus_t status;
+  uint8_t s;
+
+  if (ctrl == NULL)
+  {
+    return MECH_ERR_INVALID_ARG;
+  }
+  if (ctrl->homed == 0U)
+  {
+    return MECH_ERR_NOT_HOMED;
+  }
+  /* Mech_ExecuteStep must see an abort latched before the first move. */
+  ctrl->fault_motor = 0U;
+  ctrl->fault_flags = 0U;
+
+  status = Mech_PlanSafeMove(&ctrl->config, &ctrl->current, target,
+                             ctrl->lidar_retracted, &plan);
+  if (status != MECH_OK)
+  {
+    return status;
+  }
+
+  for (s = 0U; s < plan.step_count; s++)
+  {
+    status = Mech_ExecuteStep(ctrl, &plan.steps[s], step_timeout_ms);
+    if (status != MECH_OK)
+    {
+      return status;
+    }
+  }
+  return MECH_OK;
+}
+
+/* At 45 mm/rev, 4 rpm is 3 mm/s. Limit each absolute command to another
+ * 2 mm so a broken UART cannot leave a full-stroke speed command running. */
+#define TEACH_SPEED_RPM        4U
+#define TEACH_STEP_MM          2.0f
+#define TEACH_STEP_TIMEOUT_MS  2000U
+#define TEACH_COUNTS_PER_REV   65536.0f
+
+static MechStatus_t Mech_ReadLiftTravel(MechController_t *ctrl, float *travel)
+{
+  uint8_t status;
+  int64_t counts;
+  if (Motor_UART_ReadStatus(MOTOR_ID_6, &status, MECH_STATUS_TIMEOUT_MS) != HAL_OK)
+  {
+    return MECH_ERR_UART;
+  }
+  if ((status & (Y42_STATUS_STALL_PROTECT | Y42_STATUS_STALLED)) != 0U)
+  {
+    ctrl->fault_flags = status;
+    return MECH_ERR_MOTOR_STALL;
+  }
+  if ((status & Y42_STATUS_ENABLED) == 0U ||
+      Motor_UART_ReadEncoderCounts(MOTOR_ID_6, &counts, MECH_STATUS_TIMEOUT_MS) != HAL_OK)
+  {
+    return MECH_ERR_UART;
+  }
+
+  /* M6 was zeroed at the top. The encoder polarity depends on motor setup. */
+  *travel = fabsf((float)counts) * ctrl->config.lift_mm_per_rev / TEACH_COUNTS_PER_REV;
+  if (*travel > ctrl->config.lift_max_mm - ctrl->config.lift_min_mm + MECH_POS_EPSILON)
+  {
+    return MECH_ERR_OUT_OF_RANGE;
+  }
+  return MECH_OK;
+}
+
+MechStatus_t Mech_TeachLiftDrop(MechController_t *ctrl,
+                                const volatile uint8_t *stop_requested,
+                                float *drop_mm)
+{
+  MechPose_t target;
+  MechStep_t step;
+  MechStatus_t status;
+  float start, travel, previous, limit, goal;
+  uint32_t waited = 0U;
+  uint8_t stable = 0U;
+
+  if (ctrl == NULL || stop_requested == NULL || drop_mm == NULL ||
+      !Mech_IsConfigValid(&ctrl->config))
+  {
+    return MECH_ERR_INVALID_ARG;
+  }
+  if (!ctrl->homed) { return MECH_ERR_NOT_HOMED; }
+  target = ctrl->current;
+  target.lift_mm = ctrl->config.lift_min_mm;
+  status = Mech_PoseToStep(&ctrl->config, &target, &step);
+  if (status != MECH_OK) { return status; }
+  ctrl->fault_flags = 0U;
+  if (ctrl->abort_requested) { goto aborted; }
+  if (*stop_requested) { return MECH_ERR_DROP_CANCELLED; }
+
+  limit = ctrl->config.lift_max_mm - ctrl->config.lift_min_mm;
+  status = Mech_ReadLiftTravel(ctrl, &start);
+  if (status != MECH_OK) { goto fault; }
+  if (fabsf(ctrl->config.lift_max_mm - ctrl->current.lift_mm - start) > 0.5f)
+  {
+    status = MECH_ERR_OUT_OF_RANGE;
+    goto fault;
+  }
+
+  travel = goal = start;
+  while (travel < limit - MECH_POS_EPSILON)
+  {
+    if (ctrl->abort_requested) { goto aborted; }
+    if (*stop_requested) { break; }
+    if (travel >= goal - MECH_POS_EPSILON && goal < limit)
+    {
+      goal = travel + TEACH_STEP_MM;
+      if (goal > limit) { goal = limit; }
+      target.lift_mm = ctrl->config.lift_max_mm - goal;
+      status = Mech_PoseToStep(&ctrl->config, &target, &step);
+      if (status != MECH_OK) { goto fault; }
+      if (ctrl->abort_requested) { goto aborted; }
+      if (*stop_requested) { break; }
+      if (Motor_UART_MovePulses(MOTOR_ID_6, step.dir[1], TEACH_SPEED_RPM,
+                                ctrl->config.accel[1], step.pulses[1],
+                                MECH_EMM_MODE_ABSOLUTE, 0U) != HAL_OK)
+      {
+        status = MECH_ERR_UART;
+        goto fault;
+      }
+      waited = 0U;
+    }
+    vTaskDelay(pdMS_TO_TICKS(MECH_POLL_INTERVAL_MS));
+    waited += MECH_POLL_INTERVAL_MS;
+    if (ctrl->abort_requested) { goto aborted; }
+    if (*stop_requested) { break; }
+    status = Mech_ReadLiftTravel(ctrl, &travel);
+    if (status != MECH_OK) { goto fault; }
+    if (travel < start - MECH_POS_EPSILON || travel > goal + 0.25f)
+    {
+      status = MECH_ERR_OUT_OF_RANGE;
+      goto fault;
+    }
+    if (waited >= TEACH_STEP_TIMEOUT_MS)
+    {
+      status = MECH_ERR_TIMEOUT;
+      goto fault;
+    }
+  }
+
+  /* 0xFE holds torque. Sample AFTER braking, never infer height from time. */
+  if (Motor_UART_Stop(MOTOR_ID_6, 0U) != HAL_OK)
+  {
+    status = MECH_ERR_UART;
+    goto fault;
+  }
+  previous = -1.0f;
+  for (waited = 0U; waited < 500U; waited += MECH_POLL_INTERVAL_MS)
+  {
+    vTaskDelay(pdMS_TO_TICKS(MECH_POLL_INTERVAL_MS));
+    if (ctrl->abort_requested) { goto aborted; }
+    status = Mech_ReadLiftTravel(ctrl, &travel);
+    if (status != MECH_OK) { goto fault; }
+    if (travel < start - MECH_POS_EPSILON || travel > goal + 0.25f)
+    {
+      status = MECH_ERR_OUT_OF_RANGE;
+      goto fault;
+    }
+    stable = (fabsf(previous - travel) <= 0.02f) ? (uint8_t)(stable + 1U) : 0U;
+    if (stable >= 2U) { break; }
+    previous = travel;
+  }
+  if (stable < 2U)
+  {
+    status = MECH_ERR_TIMEOUT;
+    goto fault;
+  }
+  if (ctrl->abort_requested) { goto aborted; }
+  if (travel > limit) { travel = limit; }
+  target.lift_mm = ctrl->config.lift_max_mm - travel;
+  status = Mech_PoseToStep(&ctrl->config, &target, &step);
+  if (status != MECH_OK) { goto fault; }
+  ctrl->current.lift_mm = target.lift_mm;
+  ctrl->last_pulses[1] = step.pulses[1];
+  ctrl->last_dir[1] = step.dir[1];
+  ctrl->fault_motor = 0U;
+  if (travel >= limit - MECH_POS_EPSILON) { return MECH_ERR_DROP_LIMIT; }
+  if (travel <= start + MECH_POS_EPSILON) { return MECH_ERR_DROP_CANCELLED; }
+  *drop_mm = travel - start;
+  return MECH_OK;
+
+aborted:
+  status = MECH_ERR_ABORTED;
+fault:
+  ctrl->fault_motor = (uint8_t)MOTOR_ID_6;
+  (void)Mech_EmergencyStop(ctrl);
+  return status;
+}

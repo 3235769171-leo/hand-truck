@@ -122,7 +122,7 @@ void JC014_Init(void)
   configASSERT(jc014_mutex != NULL);
 }
 
-HAL_StatusTypeDef JC014_SendCommand(const char *command, uint32_t wait_ms)
+static HAL_StatusTypeDef JC024_SendCommandLocked(const char *command, uint32_t wait_ms)
 {
   size_t length;
   HAL_StatusTypeDef status;
@@ -172,8 +172,12 @@ HAL_StatusTypeDef JC014_SendCommand(const char *command, uint32_t wait_ms)
     {
       break;
     }
-    status = HAL_UART_Receive(&huart4, &reply_byte, 1U,
-                              timeout_ms - elapsed_ms);
+    status = HAL_UART_Receive(&huart4, &reply_byte, 1U, 0U);
+    if (status == HAL_TIMEOUT)
+    {
+      vTaskDelay(pdMS_TO_TICKS(1U));
+      continue;
+    }
     if (status != HAL_OK)
     {
       break;
@@ -208,6 +212,20 @@ HAL_StatusTypeDef JC014_SendCommand(const char *command, uint32_t wait_ms)
   return HAL_OK;
 }
 
+
+HAL_StatusTypeDef JC014_SendCommand(const char *command, uint32_t wait_ms)
+{
+  HAL_StatusTypeDef status;
+  if ((jc014_mutex == NULL) ||
+      (xSemaphoreTake(jc014_mutex, portMAX_DELAY) != pdTRUE))
+  {
+    return HAL_ERROR;
+  }
+  status = JC024_SendCommandLocked(command, wait_ms);
+  (void)xSemaphoreGive(jc014_mutex);
+  return status;
+}
+
 HAL_StatusTypeDef JC014_ClearScreen(void)
 {
   HAL_StatusTypeDef status;
@@ -218,7 +236,7 @@ HAL_StatusTypeDef JC014_ClearScreen(void)
     return HAL_ERROR;
   }
 
-  status = JC014_SendCommand("DIR(1);BOXF(0,0,319,239,15);\r\n",
+  status = JC024_SendCommandLocked("DIR(1);BOXF(0,0,319,239,15);\r\n",
                              JC024_CLEAR_WAIT_MS + JC024_TEXT_WAIT_MS);
   if (status == HAL_OK)
   {
@@ -243,7 +261,7 @@ static HAL_StatusTypeDef JC024_PrepareScreen(void)
     return HAL_OK;
   }
 
-  status = JC014_SendCommand("DIR(1);\r\n", 50U);
+  status = JC024_SendCommandLocked("DIR(1);\r\n", 50U);
   if (status == HAL_OK)
   {
     jc014_screen_configured = 1U;
@@ -263,7 +281,7 @@ static HAL_StatusTypeDef JC024_ClearArea(uint16_t x1, uint16_t y1,
   {
     return HAL_ERROR;
   }
-  return JC014_SendCommand(jc024_draw_batch, JC024_CLEAR_WAIT_MS);
+  return JC024_SendCommandLocked(jc024_draw_batch, JC024_CLEAR_WAIT_MS);
 }
 
 static HAL_StatusTypeDef JC024_AppendBox(size_t *length, uint16_t x1,
@@ -368,7 +386,7 @@ static HAL_StatusTypeDef JC024_DrawGlyph(uint16_t x, uint16_t y,
   jc024_draw_batch[batch_length++] = '\r';
   jc024_draw_batch[batch_length++] = '\n';
   jc024_draw_batch[batch_length] = '\0';
-  return JC014_SendCommand(jc024_draw_batch,
+  return JC024_SendCommandLocked(jc024_draw_batch,
                            ((uint32_t)count + (clear_cell != 0U ? 1U : 0U)) *
                            JC024_BOX_TIME_MS);
 }
@@ -395,7 +413,7 @@ HAL_StatusTypeDef JC014_ShowStartupScreen(void)
     return HAL_ERROR;
   }
 
-  status = JC014_SendCommand("DIR(1);\r\n", 150U);
+  status = JC024_SendCommandLocked("DIR(1);\r\n", 150U);
   if (status != HAL_OK)
   {
     jc014_status = JC014_STATUS_UART_ERROR;
@@ -403,7 +421,7 @@ HAL_StatusTypeDef JC014_ShowStartupScreen(void)
     return status;
   }
 
-  status = JC014_SendCommand("CLR(15);\r\n", 150U);
+  status = JC024_SendCommandLocked("CLR(15);\r\n", 150U);
   if (status != HAL_OK)
   {
     jc014_status = JC014_STATUS_UART_ERROR;
@@ -661,7 +679,7 @@ HAL_StatusTypeDef JC014_ShowQrPayload(const char *text)
   status = JC024_PrepareScreen();
   if (status == HAL_OK)
   {
-    status = JC014_SendCommand(command,
+    status = JC024_SendCommandLocked(command,
                                JC024_CLEAR_WAIT_MS + JC024_TEXT_WAIT_MS);
   }
   if (status != HAL_OK)

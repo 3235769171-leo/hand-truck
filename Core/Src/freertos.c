@@ -7,32 +7,36 @@
 
 #include "FreeRTOS.h"
 #include "task.h"
-#include "semphr.h"
 #include "main.h"
 #include "jc014.h"
 #include "motor_control.h"
+#include "servo.h"
 #include "task_basis.h"
 #include "usart.h"
+#include "zdt_y42.h"
+#include "app_priorities.h"
+#include "wt61.h"
+#include "vision_uart.h"
 
-/* Reserve higher levels for future motion control and safety tasks. */
-#define KEY_TASK_PRIORITY      (tskIDLE_PRIORITY + 3U)
-#define JC014_TASK_PRIORITY    (tskIDLE_PRIORITY + 2U)
-#define LUBANCAT_RX_TASK_PRIORITY (tskIDLE_PRIORITY + 2U)
-#define DISPLAY_TASK_PRIORITY (tskIDLE_PRIORITY + 1U)
-#define UART_TEST_TASK_PRIORITY (tskIDLE_PRIORITY + 1U)
-#define LUBANCAT_RX_QUEUE_LENGTH 64U
+/* Holds more than two maximum-size QR frames during short scheduling delays. */
+#define LUBANCAT_RX_QUEUE_LENGTH 256U
 #define LUBANCAT_PAYLOAD_BUFFER_SIZE (JC014_QR_PAYLOAD_MAX_BYTES + 1U)
 
 static TaskHandle_t keyTaskHandle;
-static TaskHandle_t jc014TaskHandle;
 static TaskHandle_t displayTaskHandle;
-static TaskHandle_t uartTestTaskHandle;
+static TaskHandle_t wt61TaskHandle;
+static QueueHandle_t wt61RxQueue;
+static uint8_t wt61RxByte;
+static volatile uint8_t wt61RxLost;
+static volatile uint8_t wt61RxRetry;
+static WT61_Parser_t wt61Parser;
 static TaskHandle_t lubanCatRxTaskHandle;
 static TaskHandle_t lubanCatDisplayTaskHandle;
 static QueueHandle_t lubanCatRxQueue;
 static QueueHandle_t lubanCatDisplayQueue;
-static SemaphoreHandle_t jc014ReadySemaphore;
 static uint8_t lubanCatRxByte;
+static volatile uint8_t lubanCatRxLost;
+static volatile uint8_t lubanCatRxRetry;
 
 typedef enum
 {
@@ -44,8 +48,7 @@ typedef enum
 static StaticTask_t idleTaskTcb;
 static StackType_t idleTaskStack[configMINIMAL_STACK_SIZE];
 
-static void StartJc014Task(void *argument);
-static void StartUartTestTask(void *argument);
+static void StartWt61Task(void *argument);
 static void StartLubanCatRxTask(void *argument);
 static void StartLubanCatDisplayTask(void *argument);
 static uint8_t IsValidUtf8(const uint8_t *text, uint16_t length);
@@ -58,51 +61,79 @@ void MX_FREERTOS_Init(void)
 {
   TaskBasis_Init();
   Motor_Init();
+  configASSERT(Servo1_Init() == HAL_OK);
+  /* Align the turntable's logical zero to the servo's calibrated midpoint. */
+  configASSERT(Servo1_MoveToCenter() == HAL_OK);
 
   lubanCatRxQueue = xQueueCreate(LUBANCAT_RX_QUEUE_LENGTH, sizeof(uint8_t));
   lubanCatDisplayQueue = xQueueCreate(1U, LUBANCAT_PAYLOAD_BUFFER_SIZE);
-  jc014ReadySemaphore = xSemaphoreCreateBinary();
   configASSERT(lubanCatRxQueue != NULL);
   configASSERT(lubanCatDisplayQueue != NULL);
-  configASSERT(jc014ReadySemaphore != NULL);
+  JC014_Init();
+  Vision_Init(&huart1);
+  wt61RxQueue = xQueueCreate(256U, sizeof(uint8_t));
+  configASSERT(wt61RxQueue != NULL);
 
   configASSERT(xTaskCreate(StartKeyTask, "keys", 256U, NULL,
-                           KEY_TASK_PRIORITY, &keyTaskHandle) == pdPASS);
-  configASSERT(xTaskCreate(StartJc014Task, "jc014", 256U, NULL,
-                           JC014_TASK_PRIORITY, &jc014TaskHandle) == pdPASS);
+                           APP_PRIORITY_KEYS, &keyTaskHandle) == pdPASS);
   configASSERT(xTaskCreate(StartOledTask, "display", 512U, NULL,
-                           DISPLAY_TASK_PRIORITY, &displayTaskHandle) == pdPASS);
-  configASSERT(xTaskCreate(StartUartTestTask, "uart_test", 256U, NULL,
-                           UART_TEST_TASK_PRIORITY, &uartTestTaskHandle) == pdPASS);
+                           APP_PRIORITY_DISPLAY, &displayTaskHandle) == pdPASS);
+  configASSERT(xTaskCreate(StartWt61Task, "wt61_rx", 256U, NULL,
+                           APP_PRIORITY_RX, &wt61TaskHandle) == pdPASS);
   configASSERT(xTaskCreate(StartLubanCatRxTask, "lubancat_rx", 256U, NULL,
-                           LUBANCAT_RX_TASK_PRIORITY,
+                           APP_PRIORITY_RX,
                            &lubanCatRxTaskHandle) == pdPASS);
   configASSERT(xTaskCreate(StartLubanCatDisplayTask, "screen_value", 256U,
-                           NULL, DISPLAY_TASK_PRIORITY,
+                           NULL, APP_PRIORITY_DISPLAY,
                            &lubanCatDisplayTaskHandle) == pdPASS);
 }
 
-static void StartJc014Task(void *argument)
+void WT61_GetSample(WT61_Sample_t *sample)
 {
-  (void)argument;
-  JC014_Init();
-  vTaskDelay(pdMS_TO_TICKS(1000U));
-  (void)JC014_ClearScreen();
-  (void)xSemaphoreGive(jc014ReadySemaphore);
-  vTaskDelete(NULL);
+  taskENTER_CRITICAL();
+  *sample = wt61Parser.sample;
+  taskEXIT_CRITICAL();
 }
 
-static void StartUartTestTask(void *argument)
+static void StartWt61Task(void *argument)
 {
-  static const uint8_t uart5Message[] = "UART5 test: 456\r\n";
-
+  uint8_t byte;
+  uint8_t updated;
+  uint8_t group;
   (void)argument;
-
+  __HAL_UART_CLEAR_OREFLAG(&huart5);
+  wt61RxRetry = (HAL_UART_Receive_IT(&huart5, &wt61RxByte, 1U) != HAL_OK);
   for (;;)
   {
-    (void)HAL_UART_Transmit(&huart5, (uint8_t *)uart5Message,
-                            (uint16_t)(sizeof(uart5Message) - 1U), 20U);
-    vTaskDelay(pdMS_TO_TICKS(1000U));
+    taskENTER_CRITICAL();
+    if (wt61RxLost != 0U)
+    {
+      (void)xQueueReset(wt61RxQueue);
+      wt61Parser.length = 0U;
+      wt61Parser.sample.valid = 0U;
+      wt61RxLost = 0U;
+    }
+    if (wt61RxRetry != 0U)
+    {
+      wt61RxRetry = (HAL_UART_Receive_IT(&huart5, &wt61RxByte, 1U) != HAL_OK);
+    }
+    taskEXIT_CRITICAL();
+    if (xQueueReceive(wt61RxQueue, &byte, pdMS_TO_TICKS(20U)) == pdPASS)
+    {
+      taskENTER_CRITICAL();
+      if (wt61RxLost == 0U)
+      {
+        updated = WT61_Feed(&wt61Parser, byte);
+        for (group = 0U; group < 3U; group++)
+        {
+          if ((updated & (1U << group)) != 0U)
+          {
+            wt61Parser.sample.updated_ms[group] = HAL_GetTick();
+          }
+        }
+      }
+      taskEXIT_CRITICAL();
+    }
   }
 }
 
@@ -228,12 +259,36 @@ static void StartLubanCatRxTask(void *argument)
   LubanCatRxState_t state = LUBANCAT_WAIT_HEADER_AA;
 
   (void)argument;
-  configASSERT(HAL_UART_Receive_IT(&huart1, &lubanCatRxByte, 1U) == HAL_OK);
+  lubanCatRxRetry =
+      (HAL_UART_Receive_IT(&huart1, &lubanCatRxByte, 1U) != HAL_OK);
 
   for (;;)
   {
-    if (xQueueReceive(lubanCatRxQueue, &character, portMAX_DELAY) == pdPASS)
+    /* Never publish a frame assembled across a lost byte or UART error. */
+    taskENTER_CRITICAL();
+    if (lubanCatRxLost != 0U)
     {
+      (void)xQueueReset(lubanCatRxQueue);
+      lubanCatRxLost = 0U;
+      state = LUBANCAT_WAIT_HEADER_AA;
+      payload_length = 0U;
+      overflowed = 0U;
+      trailing_55 = 0U;
+      Vision_OnRxError();
+    }
+    if (lubanCatRxRetry != 0U)
+    {
+      lubanCatRxRetry =
+          (HAL_UART_Receive_IT(&huart1, &lubanCatRxByte, 1U) != HAL_OK);
+    }
+    taskEXIT_CRITICAL();
+    if (xQueueReceive(lubanCatRxQueue, &character, pdMS_TO_TICKS(20U)) == pdPASS)
+    {
+      if (lubanCatRxLost != 0U) { continue; }
+      if (state != LUBANCAT_IN_PAYLOAD)
+      {
+        Vision_OnRxByte(character);
+      }
       if (state == LUBANCAT_WAIT_HEADER_AA)
       {
         if (character == 0xAAU)
@@ -293,7 +348,9 @@ static void StartLubanCatDisplayTask(void *argument)
   char payload[LUBANCAT_PAYLOAD_BUFFER_SIZE];
 
   (void)argument;
-  configASSERT(xSemaphoreTake(jc014ReadySemaphore, portMAX_DELAY) == pdTRUE);
+  /* This task owns UART4, including its startup white background. */
+  vTaskDelay(pdMS_TO_TICKS(1000U));
+  (void)JC014_ClearScreen();
   for (;;)
   {
     if (xQueueReceive(lubanCatDisplayQueue, payload, portMAX_DELAY) == pdPASS)
@@ -309,18 +366,51 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 
   if (huart->Instance == USART1)
   {
-    (void)xQueueSendFromISR(lubanCatRxQueue, &lubanCatRxByte,
-                            &higherPriorityTaskWoken);
-    (void)HAL_UART_Receive_IT(&huart1, &lubanCatRxByte, 1U);
+    uint8_t received = lubanCatRxByte;
+    lubanCatRxRetry =
+        (HAL_UART_Receive_IT(&huart1, &lubanCatRxByte, 1U) != HAL_OK);
+    if (xQueueSendFromISR(lubanCatRxQueue, &received,
+                          &higherPriorityTaskWoken) != pdPASS)
+    {
+      lubanCatRxLost = 1U;
+    }
     portYIELD_FROM_ISR(higherPriorityTaskWoken);
+  }
+  else if (huart->Instance == UART5)
+  {
+    uint8_t received = wt61RxByte;
+    wt61RxRetry = (HAL_UART_Receive_IT(&huart5, &wt61RxByte, 1U) != HAL_OK);
+    if (xQueueSendFromISR(wt61RxQueue, &received,
+                          &higherPriorityTaskWoken) != pdPASS)
+    {
+      wt61RxLost = 1U;
+    }
+    portYIELD_FROM_ISR(higherPriorityTaskWoken);
+  }
+  else
+  {
+    Y42_RxEventFromISR(huart);
   }
 }
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-  if (huart->Instance == USART1)
+  if (huart->Instance == UART5)
   {
-    (void)HAL_UART_Receive_IT(&huart1, &lubanCatRxByte, 1U);
+    __HAL_UART_CLEAR_OREFLAG(huart);
+    wt61RxLost = 1U;
+    wt61RxRetry = (HAL_UART_Receive_IT(&huart5, &wt61RxByte, 1U) != HAL_OK);
+  }
+  else if (huart->Instance == USART1)
+  {
+    __HAL_UART_CLEAR_OREFLAG(huart);
+    lubanCatRxLost = 1U;
+    lubanCatRxRetry =
+        (HAL_UART_Receive_IT(&huart1, &lubanCatRxByte, 1U) != HAL_OK);
+  }
+  else
+  {
+    Y42_RxEventFromISR(huart);
   }
 }
 

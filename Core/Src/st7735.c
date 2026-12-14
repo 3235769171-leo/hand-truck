@@ -4,12 +4,6 @@
 #include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
-#include "adc.h"
-#include "can.h"
-#include "spi.h"
-#include "tim.h"
-#include "usart.h"
-#include "gpio.h"
 #define ST7735_SWRESET       0x01U
 #define ST7735_SLPOUT        0x11U
 #define ST7735_NORON         0x13U

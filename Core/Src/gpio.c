@@ -52,6 +52,14 @@ void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOD_CLK_ENABLE();
 
+  /* Preload PD10 high before enabling its output driver. */
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_10, GPIO_PIN_SET);
+  GPIO_InitStruct.Pin = GPIO_PIN_10;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
+
   /* Keep the SPI display deselected, out of reset, and backlight enabled. */
   HAL_GPIO_WritePin(GPIOB, OLED_GPIO1_Pin, GPIO_PIN_SET);
   HAL_GPIO_WritePin(GPIOB, OLED_GPIO2_Pin, GPIO_PIN_RESET);

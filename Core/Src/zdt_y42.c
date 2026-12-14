@@ -25,6 +25,10 @@ static SemaphoreHandle_t y42_uart2_mutex;
 static SemaphoreHandle_t y42_uart3_mutex;
 static StaticSemaphore_t y42_uart2_mutex_storage;
 static StaticSemaphore_t y42_uart3_mutex_storage;
+static SemaphoreHandle_t y42_uart2_rx_done;
+static SemaphoreHandle_t y42_uart3_rx_done;
+static StaticSemaphore_t y42_uart2_rx_storage;
+static StaticSemaphore_t y42_uart3_rx_storage;
 
 void Y42_Init(void)
 {
@@ -35,6 +39,37 @@ void Y42_Init(void)
   if (y42_uart3_mutex == NULL)
   {
     y42_uart3_mutex = xSemaphoreCreateMutexStatic(&y42_uart3_mutex_storage);
+  }
+  if (y42_uart2_rx_done == NULL)
+  {
+    y42_uart2_rx_done = xSemaphoreCreateBinaryStatic(&y42_uart2_rx_storage);
+    y42_uart3_rx_done = xSemaphoreCreateBinaryStatic(&y42_uart3_rx_storage);
+  }
+  configASSERT(y42_uart2_mutex != NULL);
+  configASSERT(y42_uart3_mutex != NULL);
+  configASSERT(y42_uart2_rx_done != NULL);
+  configASSERT(y42_uart3_rx_done != NULL);
+  HAL_NVIC_SetPriority(USART2_IRQn, 5U, 0U);
+  HAL_NVIC_EnableIRQ(USART2_IRQn);
+  HAL_NVIC_SetPriority(USART3_IRQn, 5U, 0U);
+  HAL_NVIC_EnableIRQ(USART3_IRQn);
+}
+
+static SemaphoreHandle_t Y42_GetRxSemaphore(UART_HandleTypeDef *uart)
+{
+  if (uart == &huart2) { return y42_uart2_rx_done; }
+  if (uart == &huart3) { return y42_uart3_rx_done; }
+  return NULL;
+}
+
+void Y42_RxEventFromISR(UART_HandleTypeDef *uart)
+{
+  SemaphoreHandle_t done = Y42_GetRxSemaphore(uart);
+  BaseType_t woken = pdFALSE;
+  if (done != NULL)
+  {
+    (void)xSemaphoreGiveFromISR(done, &woken);
+    portYIELD_FROM_ISR(woken);
   }
 }
 
@@ -114,125 +149,86 @@ static uint32_t GetU32BE(const uint8_t *buffer)
          (uint32_t)buffer[3];
 }
 
+/* One mutex covers the entire request/reply, with RX armed before TX. */
+static HAL_StatusTypeDef Y42_Transfer(UART_HandleTypeDef *uart,
+                                      const uint8_t *request, uint16_t length,
+                                      uint8_t *response, uint16_t response_length,
+                                      uint32_t timeout)
+{
+  SemaphoreHandle_t done = Y42_GetRxSemaphore(uart);
+  uint16_t received = 0U;
+  HAL_StatusTypeDef status;
+
+  if ((done == NULL) || (request == NULL) || (length == 0U) ||
+      ((response_length != 0U) && (response == NULL)))
+  {
+    return HAL_ERROR;
+  }
+  Y42_LockUart(uart);
+  (void)xSemaphoreTake(done, 0U);
+  __HAL_UART_CLEAR_OREFLAG(uart);
+  if (response_length != 0U)
+  {
+    status = HAL_UART_Receive_IT(uart, response, response_length);
+    if (status != HAL_OK) { goto finished; }
+  }
+  status = HAL_UART_Transmit(uart, (uint8_t *)request, length, Y42_UART_TIMEOUT);
+  if (response_length != 0U)
+  {
+    if (status == HAL_OK)
+    {
+      /* A reply that arrived during TX is already latched in this semaphore. */
+      (void)xSemaphoreTake(done, pdMS_TO_TICKS(timeout));
+      taskENTER_CRITICAL();
+      received = (uint16_t)(response_length - uart->RxXferCount);
+      status = (uart->ErrorCode != HAL_UART_ERROR_NONE) ? HAL_ERROR :
+               ((received == response_length) ? HAL_OK : HAL_TIMEOUT);
+      (void)HAL_UART_AbortReceive(uart);
+      taskEXIT_CRITICAL();
+    }
+    else
+    {
+      (void)HAL_UART_AbortReceive(uart);
+    }
+  }
+finished:
+  Y42_SaveLastRx(response, received,
+                 ((response_length == 0U) && (status == HAL_OK)) ? HAL_TIMEOUT : status);
+  Y42_UnlockUart(uart);
+  return status;
+}
+
+static HAL_StatusTypeDef Y42_ExchangeOn(UART_HandleTypeDef *uart,
+                                        uint8_t address,
+                                        const uint8_t *request,
+                                        uint16_t request_length,
+                                        uint8_t *response,
+                                        uint16_t response_length,
+                                        uint32_t timeout)
+{
+  HAL_StatusTypeDef status;
+  if ((address == 0U) || (response == NULL) || (response_length == 0U))
+  {
+    return HAL_ERROR;
+  }
+  status = Y42_Transfer(uart, request, request_length,
+                        response, response_length, timeout);
+  if ((status == HAL_OK) && ((response[0] != address) ||
+      (response[response_length - 1U] != Y42_FIXED_TAIL)))
+  {
+    status = HAL_ERROR;
+  }
+  return status;
+}
+
 static HAL_StatusTypeDef Y42_Exchange(const uint8_t *request,
                                       uint16_t request_length,
                                       uint8_t *response,
                                       uint16_t response_length,
                                       uint32_t timeout)
 {
-  HAL_StatusTypeDef status;
-
-  if ((request == NULL) || (response == NULL) || (request_length == 0U) ||
-      (response_length == 0U))
-  {
-    return HAL_ERROR;
-  }
-
-  Y42_LockUart(&huart3);
-
-  status = HAL_UART_Transmit(&huart3, (uint8_t *)request,
-                             request_length, Y42_UART_TIMEOUT);
-  if (status != HAL_OK)
-  {
-    goto exit;
-  }
-
-  status = HAL_UART_Receive(&huart3, response, response_length, timeout);
-  if (status == HAL_OK)
-  {
-    Y42_SaveLastRx(response, response_length, status);
-  }
-  else
-  {
-    Y42_SaveLastRx(NULL, 0U, status);
-  }
-
-  if (status != HAL_OK)
-  {
-    goto exit;
-  }
-
-  if ((response[0] != y42_address) ||
-      (response[response_length - 1U] != Y42_FIXED_TAIL))
-  {
-    status = HAL_ERROR;
-    goto exit;
-  }
-
-exit:
-  Y42_UnlockUart(&huart3);
-  return status;
-}
-
-static HAL_StatusTypeDef Y42_SendAndAck(const uint8_t *frame,
-                                        uint16_t length,
-                                        uint8_t function,
-                                        uint32_t timeout)
-{
-  uint8_t response[4];
-  HAL_StatusTypeDef status;
-
-  if ((frame == NULL) || (length == 0U))
-  {
-    return HAL_ERROR;
-  }
-
-  Y42_LockUart(&huart3);
-
-  status = HAL_UART_Transmit(&huart3, (uint8_t *)frame, length,
-                             Y42_UART_TIMEOUT);
-  if (status != HAL_OK)
-  {
-    goto exit;
-  }
-
-  if (y42_response_enabled == 0U)
-  {
-    Y42_SaveLastRx(NULL, 0U, HAL_TIMEOUT);
-    goto exit;
-  }
-
-  status = HAL_UART_Receive(&huart3, response, sizeof(response), timeout);
-  if (status == HAL_OK)
-  {
-    Y42_SaveLastRx(response, sizeof(response), status);
-  }
-  else
-  {
-    Y42_SaveLastRx(NULL, 0U, status);
-  }
-
-  if (status == HAL_TIMEOUT)
-  {
-    /*
-     * The motor may be configured with Response=None. The command was
-     * transmitted successfully, so a missing acknowledgement is not a
-     * reason to suppress the motion command.
-     */
-    status = HAL_OK;
-    goto exit;
-  }
-
-  if (status != HAL_OK)
-  {
-    goto exit;
-  }
-
-  if ((response[0] != y42_address) ||
-      (response[1] != function) ||
-      (response[3] != Y42_FIXED_TAIL))
-  {
-    status = HAL_ERROR;
-    goto exit;
-  }
-
-  /* 0x02 = accepted, 0x12 = already at the requested home position. */
-  status = ((response[2] == 0x02U) || (response[2] == 0x12U)) ?
-           HAL_OK : HAL_ERROR;
-
-exit:
-  Y42_UnlockUart(&huart3);
-  return status;
+  return Y42_ExchangeOn(&huart3, y42_address, request, request_length,
+                        response, response_length, timeout);
 }
 
 static HAL_StatusTypeDef Y42_SendAndAckOn(UART_HandleTypeDef *uart,
@@ -242,64 +238,27 @@ static HAL_StatusTypeDef Y42_SendAndAckOn(UART_HandleTypeDef *uart,
                                           uint8_t function,
                                           uint32_t timeout)
 {
-  uint8_t response[4];
+  uint8_t response[4] = {0U};
+  uint8_t expect_response = y42_response_enabled;
   HAL_StatusTypeDef status;
-
-  if (((uart != &huart2) && (uart != &huart3)) || (address == 0U) ||
-      (frame == NULL) || (length == 0U))
-  {
-    return HAL_ERROR;
-  }
-
-  Y42_LockUart(uart);
-
-  status = HAL_UART_Transmit(uart, (uint8_t *)frame, length,
-                             Y42_UART_TIMEOUT);
-  if (status != HAL_OK)
-  {
-    goto exit;
-  }
-
-  if (y42_response_enabled == 0U)
-  {
-    Y42_SaveLastRx(NULL, 0U, HAL_TIMEOUT);
-    goto exit;
-  }
-
-  status = HAL_UART_Receive(uart, response, sizeof(response), timeout);
-  if (status == HAL_OK)
-  {
-    Y42_SaveLastRx(response, sizeof(response), status);
-  }
-  else
-  {
-    Y42_SaveLastRx(NULL, 0U, status);
-  }
-
-  if (status == HAL_TIMEOUT)
-  {
-    status = HAL_OK;
-    goto exit;
-  }
-
-  if (status != HAL_OK)
-  {
-    goto exit;
-  }
-
+  if (address == 0U) { return HAL_ERROR; }
+  status = Y42_Transfer(uart, frame, length, response,
+                        expect_response ? sizeof(response) : 0U, timeout);
+  if ((status != HAL_OK) || (expect_response == 0U)) { return status; }
   if ((response[0] != address) || (response[1] != function) ||
       (response[3] != Y42_FIXED_TAIL))
   {
-    status = HAL_ERROR;
-    goto exit;
+    return HAL_ERROR;
   }
+  return ((response[2] == 0x02U) || (response[2] == 0x12U)) ? HAL_OK : HAL_ERROR;
+}
 
-  status = ((response[2] == 0x02U) || (response[2] == 0x12U)) ?
-           HAL_OK : HAL_ERROR;
-
-exit:
-  Y42_UnlockUart(uart);
-  return status;
+static HAL_StatusTypeDef Y42_SendAndAck(const uint8_t *frame,
+                                        uint16_t length,
+                                        uint8_t function,
+                                        uint32_t timeout)
+{
+  return Y42_SendAndAckOn(&huart3, y42_address, frame, length, function, timeout);
 }
 
 void Y42_SetAddress(uint8_t address)
@@ -529,19 +488,10 @@ HAL_StatusTypeDef Y42_SendSpeedEmmOn(UART_HandleTypeDef *uart,
 HAL_StatusTypeDef Y42_SendSyncStartOn(UART_HandleTypeDef *uart)
 {
   const uint8_t frame[] = {0x00U, 0xFFU, 0x66U, Y42_FIXED_TAIL};
-  HAL_StatusTypeDef status;
 
-  if ((uart != &huart2) && (uart != &huart3))
-  {
-    return HAL_ERROR;
-  }
-
-  /* Broadcast has no per-device acknowledgement. */
-  Y42_LockUart(uart);
-  status = HAL_UART_Transmit(uart, (uint8_t *)frame, sizeof(frame),
-                             Y42_UART_TIMEOUT);
-  Y42_UnlockUart(uart);
-  return status;
+  /* In EMM mode only address 1 replies to a broadcast. Consume its ACK. */
+  return Y42_SendAndAckOn(uart, 1U, frame, sizeof(frame), frame[1],
+                          Y42_ACK_TIMEOUT);
 }
 
 HAL_StatusTypeDef Y42_SendPositionEmmOn(UART_HandleTypeDef *uart,
@@ -592,9 +542,11 @@ HAL_StatusTypeDef Y42_ReadVersion(Y42_Version_t *version, uint32_t timeout)
   return HAL_OK;
 }
 
-HAL_StatusTypeDef Y42_ReadPosition(Y42_Position_t *position, uint32_t timeout)
+HAL_StatusTypeDef Y42_ReadPositionOn(UART_HandleTypeDef *uart, uint8_t address,
+                                     Y42_Position_t *position,
+                                     uint32_t timeout)
 {
-  const uint8_t request[3] = {y42_address, 0x36U, Y42_FIXED_TAIL};
+  const uint8_t request[3] = {address, 0x36U, Y42_FIXED_TAIL};
   uint8_t response[8];
   HAL_StatusTypeDef status;
 
@@ -603,8 +555,8 @@ HAL_StatusTypeDef Y42_ReadPosition(Y42_Position_t *position, uint32_t timeout)
     return HAL_ERROR;
   }
 
-  status = Y42_Exchange(request, sizeof(request), response,
-                        sizeof(response), timeout);
+  status = Y42_ExchangeOn(uart, address, request, sizeof(request), response,
+                          sizeof(response), timeout);
   if ((status != HAL_OK) || (response[1] != 0x36U))
   {
     return HAL_ERROR;
@@ -631,9 +583,56 @@ HAL_StatusTypeDef Y42_ReadPosition(Y42_Position_t *position, uint32_t timeout)
   return HAL_OK;
 }
 
-HAL_StatusTypeDef Y42_ReadStatus(uint8_t *status_flags, uint32_t timeout)
+HAL_StatusTypeDef Y42_ReadPosition(Y42_Position_t *position, uint32_t timeout)
 {
-  const uint8_t request[3] = {y42_address, 0x3AU, Y42_FIXED_TAIL};
+  return Y42_ReadPositionOn(&huart3, y42_address, position, timeout);
+}
+
+HAL_StatusTypeDef Y42_SendZeroPositionOn(UART_HandleTypeDef *uart,
+                                         uint8_t address)
+{
+  uint8_t frame[4];
+
+  frame[0] = address;
+  frame[1] = 0x0AU;
+  frame[2] = 0x6DU;
+  frame[3] = Y42_FIXED_TAIL;
+  return Y42_SendAndAckOn(uart, address, frame, sizeof(frame), frame[1],
+                          Y42_ACK_TIMEOUT);
+}
+
+HAL_StatusTypeDef Y42_SendSetZeroOriginOn(UART_HandleTypeDef *uart,
+                                          uint8_t address, uint8_t store)
+{
+  uint8_t frame[5];
+
+  frame[0] = address;
+  frame[1] = 0x93U;
+  frame[2] = 0x88U;
+  frame[3] = store ? 1U : 0U;
+  frame[4] = Y42_FIXED_TAIL;
+  return Y42_SendAndAckOn(uart, address, frame, sizeof(frame), frame[1],
+                          Y42_ACK_TIMEOUT);
+}
+
+HAL_StatusTypeDef Y42_SendHomeOn(UART_HandleTypeDef *uart, uint8_t address,
+                                 uint8_t home_mode, uint8_t sync)
+{
+  uint8_t frame[5];
+
+  frame[0] = address;
+  frame[1] = 0x9AU;
+  frame[2] = home_mode;
+  frame[3] = sync ? 1U : 0U;
+  frame[4] = Y42_FIXED_TAIL;
+  return Y42_SendAndAckOn(uart, address, frame, sizeof(frame), frame[1],
+                          Y42_ACK_TIMEOUT);
+}
+
+HAL_StatusTypeDef Y42_ReadStatusOn(UART_HandleTypeDef *uart, uint8_t address,
+                                   uint8_t *status_flags, uint32_t timeout)
+{
+  const uint8_t request[3] = {address, 0x3AU, Y42_FIXED_TAIL};
   uint8_t response[4];
   HAL_StatusTypeDef status;
 
@@ -642,8 +641,8 @@ HAL_StatusTypeDef Y42_ReadStatus(uint8_t *status_flags, uint32_t timeout)
     return HAL_ERROR;
   }
 
-  status = Y42_Exchange(request, sizeof(request), response,
-                        sizeof(response), timeout);
+  status = Y42_ExchangeOn(uart, address, request, sizeof(request), response,
+                          sizeof(response), timeout);
   if ((status != HAL_OK) || (response[1] != 0x3AU))
   {
     return HAL_ERROR;
@@ -651,4 +650,33 @@ HAL_StatusTypeDef Y42_ReadStatus(uint8_t *status_flags, uint32_t timeout)
 
   *status_flags = response[2];
   return HAL_OK;
+}
+
+HAL_StatusTypeDef Y42_ReadHomeStatusOn(UART_HandleTypeDef *uart,
+                                       uint8_t address, uint8_t *home_flags,
+                                       uint32_t timeout)
+{
+  const uint8_t request[3] = {address, 0x3BU, Y42_FIXED_TAIL};
+  uint8_t response[4];
+  HAL_StatusTypeDef status;
+
+  if (home_flags == NULL)
+  {
+    return HAL_ERROR;
+  }
+
+  status = Y42_ExchangeOn(uart, address, request, sizeof(request), response,
+                          sizeof(response), timeout);
+  if ((status != HAL_OK) || (response[1] != 0x3BU))
+  {
+    return HAL_ERROR;
+  }
+
+  *home_flags = response[2];
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef Y42_ReadStatus(uint8_t *status_flags, uint32_t timeout)
+{
+  return Y42_ReadStatusOn(&huart3, y42_address, status_flags, timeout);
 }

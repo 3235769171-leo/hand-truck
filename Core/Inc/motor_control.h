@@ -6,10 +6,10 @@
 
 typedef enum
 {
-  MOTOR_ID_1 = 1U,
-  MOTOR_ID_2,
-  MOTOR_ID_3,
-  MOTOR_ID_4,
+  MOTOR_ID_1 = 1U, /* Rear-left wheel. */
+  MOTOR_ID_2,      /* Rear-right wheel. */
+  MOTOR_ID_3,      /* Front-right wheel. */
+  MOTOR_ID_4,      /* Front-left wheel. */
   MOTOR_ID_5,
   MOTOR_ID_6,
   MOTOR_ID_7
@@ -19,7 +19,7 @@ typedef enum
 #define MOTOR_PULSE_MAX_HZ  20000U
 
 void Motor_Init(void);
-/* UART addresses default to motor IDs 1-7; configure the drives to match. */
+/* USART3 motors 1-4 use addresses 1-4; USART2 motors 5-7 use 1,2,3. */
 HAL_StatusTypeDef Motor_SetUartAddress(MotorId_t motor, uint8_t address);
 
 HAL_StatusTypeDef Motor_UART_Enable(MotorId_t motor, uint8_t enable,
@@ -32,6 +32,19 @@ HAL_StatusTypeDef Motor_UART_MovePulses(MotorId_t motor, uint8_t direction,
                                         uint8_t acceleration, uint32_t pulses,
                                         uint8_t mode, uint8_t sync);
 HAL_StatusTypeDef Motor_UART_Stop(MotorId_t motor, uint8_t sync);
+HAL_StatusTypeDef Motor_UART_ZeroPosition(MotorId_t motor);
+HAL_StatusTypeDef Motor_UART_SetZeroOrigin(MotorId_t motor, uint8_t store);
+HAL_StatusTypeDef Motor_UART_Home(MotorId_t motor, uint8_t home_mode,
+                                  uint8_t sync);
+HAL_StatusTypeDef Motor_UART_ReadStatus(MotorId_t motor, uint8_t *status_flags,
+                                        uint32_t timeout);
+HAL_StatusTypeDef Motor_UART_ReadHomeStatus(MotorId_t motor,
+                                            uint8_t *home_flags,
+                                            uint32_t timeout);
+/* Read signed multi-turn encoder position (65536 counts/rev in Emm mode). */
+HAL_StatusTypeDef Motor_UART_ReadEncoderCounts(MotorId_t motor,
+                                               int64_t *signed_counts,
+                                               uint32_t timeout);
 /* Trigger queued moves on the entire UART bus containing this motor. */
 HAL_StatusTypeDef Motor_UART_StartSyncedBus(MotorId_t motor);
 

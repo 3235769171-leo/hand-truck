@@ -8,6 +8,15 @@
 #define Y42_FIXED_TAIL       0x6BU
 #define Y42_LAST_RX_MAX      16U
 
+/* Status flag bits returned by command 0x3A. */
+#define Y42_STATUS_ENABLED       0x01U
+#define Y42_STATUS_IN_POSITION   0x02U
+#define Y42_STATUS_STALLED       0x04U
+#define Y42_STATUS_STALL_PROTECT 0x08U
+
+/* Homing flag bits returned by command 0x3B (bits 2 & 3 = homing / fail). */
+#define Y42_HOME_BUSY_OR_FAIL    0x0CU
+
 typedef enum
 {
   Y42_FIRMWARE_X = 0U,
@@ -35,6 +44,8 @@ extern volatile Y42_Position_t g_y42_position;
 extern volatile Y42_Version_t g_y42_version;
 
 void Y42_Init(void);
+/* Call from HAL UART receive-complete and error callbacks only. */
+void Y42_RxEventFromISR(UART_HandleTypeDef *uart);
 void Y42_SetAddress(uint8_t address);
 void Y42_SetFirmwareMode(Y42_FirmwareMode_t mode);
 void Y42_SetResponseEnabled(uint8_t enabled);
@@ -74,6 +85,20 @@ HAL_StatusTypeDef Y42_SendPositionEmmOn(UART_HandleTypeDef *uart,
                                         uint8_t acceleration,
                                         uint32_t pulses, uint8_t mode,
                                         uint8_t sync);
+HAL_StatusTypeDef Y42_SendZeroPositionOn(UART_HandleTypeDef *uart,
+                                         uint8_t address);
+HAL_StatusTypeDef Y42_SendSetZeroOriginOn(UART_HandleTypeDef *uart,
+                                          uint8_t address, uint8_t store);
+HAL_StatusTypeDef Y42_SendHomeOn(UART_HandleTypeDef *uart, uint8_t address,
+                                 uint8_t home_mode, uint8_t sync);
+HAL_StatusTypeDef Y42_ReadStatusOn(UART_HandleTypeDef *uart, uint8_t address,
+                                   uint8_t *status_flags, uint32_t timeout);
+HAL_StatusTypeDef Y42_ReadHomeStatusOn(UART_HandleTypeDef *uart,
+                                       uint8_t address, uint8_t *home_flags,
+                                       uint32_t timeout);
+HAL_StatusTypeDef Y42_ReadPositionOn(UART_HandleTypeDef *uart, uint8_t address,
+                                     Y42_Position_t *position,
+                                     uint32_t timeout);
 
 HAL_StatusTypeDef Y42_ReadVersion(Y42_Version_t *version, uint32_t timeout);
 HAL_StatusTypeDef Y42_ReadPosition(Y42_Position_t *position, uint32_t timeout);

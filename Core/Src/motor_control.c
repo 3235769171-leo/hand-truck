@@ -7,6 +7,7 @@
 
 #define MOTOR_COUNT 7U
 #define MOTOR_GROUP_COUNT 2U
+#define X42S_UART_ADDRESS 3U
 
 typedef struct
 {
@@ -25,15 +26,15 @@ static const MotorRoute_t motor_routes[MOTOR_COUNT] =
   {&htim1, TIM_CHANNEL_3, 0U, DIR2_GPIO_Port, DIR2_Pin, &huart3, 2U},
   {&htim1, TIM_CHANNEL_4, 0U, DIR3_GPIO_Port, DIR3_Pin, &huart3, 3U},
   {&htim1, TIM_CHANNEL_1, 0U, DIR4_GPIO_Port, DIR4_Pin, &huart3, 4U},
-  {&htim2, TIM_CHANNEL_1, 1U, DIR5_GPIO_Port, DIR5_Pin, &huart2, 5U},
-  {&htim2, TIM_CHANNEL_2, 1U, DIR6_GPIO_Port, DIR6_Pin, &huart2, 6U},
-  {&htim2, TIM_CHANNEL_4, 1U, DIR7_GPIO_Port, DIR7_Pin, &huart2, 7U}
+  {&htim2, TIM_CHANNEL_1, 1U, DIR5_GPIO_Port, DIR5_Pin, &huart2, 1U},
+  {&htim2, TIM_CHANNEL_2, 1U, DIR6_GPIO_Port, DIR6_Pin, &huart2, 2U},
+  {&htim2, TIM_CHANNEL_4, 1U, DIR7_GPIO_Port, DIR7_Pin, &huart2, X42S_UART_ADDRESS}
 };
 
 static SemaphoreHandle_t motor_mutex;
 static StaticSemaphore_t motor_mutex_storage;
 static uint8_t motor_initialized;
-static uint8_t motor_uart_addresses[MOTOR_COUNT] = {1U, 2U, 3U, 4U, 5U, 6U, 7U};
+static uint8_t motor_uart_addresses[MOTOR_COUNT] = {1U, 2U, 3U, 4U, 1U, 2U, X42S_UART_ADDRESS};
 static volatile uint32_t motor_remaining[MOTOR_COUNT];
 static volatile uint8_t group_active[MOTOR_GROUP_COUNT];
 static volatile uint8_t group_pending[MOTOR_GROUP_COUNT];
@@ -387,6 +388,81 @@ HAL_StatusTypeDef Motor_UART_Stop(MotorId_t motor, uint8_t sync)
   uint8_t address;
   HAL_StatusTypeDef status = Motor_GetUartTarget(motor, &uart, &address);
   return (status == HAL_OK) ? Y42_SendStopOn(uart, address, sync) : status;
+}
+
+HAL_StatusTypeDef Motor_UART_ZeroPosition(MotorId_t motor)
+{
+  UART_HandleTypeDef *uart;
+  uint8_t address;
+  HAL_StatusTypeDef status = Motor_GetUartTarget(motor, &uart, &address);
+  return (status == HAL_OK) ? Y42_SendZeroPositionOn(uart, address) : status;
+}
+
+HAL_StatusTypeDef Motor_UART_SetZeroOrigin(MotorId_t motor, uint8_t store)
+{
+  UART_HandleTypeDef *uart;
+  uint8_t address;
+  HAL_StatusTypeDef status = Motor_GetUartTarget(motor, &uart, &address);
+  return (status == HAL_OK) ?
+         Y42_SendSetZeroOriginOn(uart, address, store) : status;
+}
+
+HAL_StatusTypeDef Motor_UART_Home(MotorId_t motor, uint8_t home_mode,
+                                  uint8_t sync)
+{
+  UART_HandleTypeDef *uart;
+  uint8_t address;
+  HAL_StatusTypeDef status = Motor_GetUartTarget(motor, &uart, &address);
+  return (status == HAL_OK) ?
+         Y42_SendHomeOn(uart, address, home_mode, sync) : status;
+}
+
+HAL_StatusTypeDef Motor_UART_ReadStatus(MotorId_t motor, uint8_t *status_flags,
+                                        uint32_t timeout)
+{
+  UART_HandleTypeDef *uart;
+  uint8_t address;
+  HAL_StatusTypeDef status = Motor_GetUartTarget(motor, &uart, &address);
+  return (status == HAL_OK) ?
+         Y42_ReadStatusOn(uart, address, status_flags, timeout) : status;
+}
+
+HAL_StatusTypeDef Motor_UART_ReadHomeStatus(MotorId_t motor,
+                                            uint8_t *home_flags,
+                                            uint32_t timeout)
+{
+  UART_HandleTypeDef *uart;
+  uint8_t address;
+  HAL_StatusTypeDef status = Motor_GetUartTarget(motor, &uart, &address);
+  return (status == HAL_OK) ?
+         Y42_ReadHomeStatusOn(uart, address, home_flags, timeout) : status;
+}
+
+HAL_StatusTypeDef Motor_UART_ReadEncoderCounts(MotorId_t motor,
+                                               int64_t *signed_counts,
+                                               uint32_t timeout)
+{
+  UART_HandleTypeDef *uart;
+  uint8_t address;
+  Y42_Position_t pos;
+  HAL_StatusTypeDef status;
+
+  if (signed_counts == NULL)
+  {
+    return HAL_ERROR;
+  }
+  status = Motor_GetUartTarget(motor, &uart, &address);
+  if (status != HAL_OK)
+  {
+    return status;
+  }
+  status = Y42_ReadPositionOn(uart, address, &pos, timeout);
+  if (status != HAL_OK)
+  {
+    return status;
+  }
+  *signed_counts = (pos.sign != 0U) ? -(int64_t)pos.raw : (int64_t)pos.raw;
+  return HAL_OK;
 }
 
 HAL_StatusTypeDef Motor_UART_StartSyncedBus(MotorId_t motor)

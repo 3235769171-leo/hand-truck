@@ -80,9 +80,11 @@ static char chassis_status_line[24];
 static jmp_buf finished;
 static unsigned top_waits, servo_polls, chassis_stops, mech_estops, zeroes, pan_saves;
 static unsigned linear_moves, yaw_turns, heading_captures;
-static unsigned drive_enables, align_twists, align_cmd_07, align_cmd_14, align_cmd_01;
+static unsigned drive_enables, align_twists, align_cmd_03, align_cmd_07, align_cmd_14, align_cmd_01;
 static unsigned align_step;
 static uint8_t align_mode;
+static uint8_t ring_align_mode;
+static unsigned ring_align_step;
 static ChassisTwist_t last_align_twist;
 static uint8_t last_align_accel;
 static int claw_open;
@@ -100,6 +102,7 @@ HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *u, uint8_t *p, uint16_t 
 {
   assert(u == &uart && timeout > 0 && n == 3 && p[0] == 0xAA && p[2] == 0xBB);
   if (p[1] == 0x01) { pending_reply = 0; align_cmd_01++; return HAL_OK; }
+  if (p[1] == 0x03) { assert(claw_open == 1 && servo_polls == 0); align_cmd_03++; return HAL_OK; }
   if (p[1] == 0x07) { assert(claw_open == 1 && servo_polls == 0); align_cmd_07++; return HAL_OK; }
   if (p[1] == 0x14) { align_cmd_14++; return HAL_OK; }
   assert(p[1] == 0x02 && strcmp(mech_trace, "O") == 0);
@@ -114,6 +117,17 @@ static void FeedCenter(uint16_t x, uint16_t y)
   const uint8_t frame[] = {
     0xCC, 5, (uint8_t)(x & 0xFFU), (uint8_t)(x >> 8),
     (uint8_t)(y & 0xFFU), (uint8_t)(y >> 8), 0xDD
+  };
+  for (unsigned i=0; i<sizeof(frame); ++i) { Vision_OnRxByte(frame[i]); }
+}
+static void FeedRing(uint16_t x, uint16_t y, float ang_deg)
+{
+  uint8_t ab[4];
+  memcpy(ab, &ang_deg, 4);
+  const uint8_t frame[] = {
+    0xCC, 3, (uint8_t)(x & 0xFFU), (uint8_t)(x >> 8),
+    (uint8_t)(y & 0xFFU), (uint8_t)(y >> 8),
+    ab[0], ab[1], ab[2], ab[3], 0xDD
   };
   for (unsigned i=0; i<sizeof(frame); ++i) { Vision_OnRxByte(frame[i]); }
 }
@@ -152,6 +166,32 @@ static unsigned ulTaskNotifyTake(unsigned clear, uint32_t timeout)
       }
       /* Inside +-8 px deadzone -> settles after 4 frames. */
       FeedCenter(642U, 358U);
+    }
+  } else if (ring_align_mode != 0U) {
+    now_ms += timeout;
+    ring_align_step++;
+    if (ring_align_step == 1U) {
+      FeedRing(10720U, 440U, 5.0f);
+    } else if (ring_align_step == 2U) {
+      assert(last_align_twist.wz_radps > 0.0f &&
+             last_align_twist.vx_mps == 0.0f &&
+             last_align_twist.vy_mps == 0.0f);
+      FeedRing(10720U, 440U, 0.2f);
+    } else if (ring_align_step <= 4U) {
+      FeedRing(10720U, 440U, 0.2f);
+    } else if (ring_align_step == 5U) {
+      /* Stage 2 blue coarse (720, 440) -> err_x=-80, err_y=-80 -> vx>0, vy<0. */
+      FeedRing(10720U, 440U, 0.1f);
+    } else if (ring_align_step == 6U) {
+      assert(last_align_twist.vx_mps > 0.0f && last_align_twist.vy_mps < 0.0f &&
+             last_align_twist.wz_radps == 0.0f);
+      /* Blue centered must wait for red refined center, never lock done. */
+      FeedRing(10640U, 360U, 0.1f);
+    } else if (ring_align_step == 7U) {
+      assert(strcmp(chassis_status_line, "S2: WAIT RED...") == 0);
+      FeedRing(642U, 358U, 0.1f);
+    } else {
+      FeedRing(642U, 358U, 0.1f);
     }
   }
   return 1U;
@@ -330,7 +370,7 @@ int main(void)
   assert(claw_open == 0 && g_mech.current.lift_mm == 82.0f && g_mech.current.ext_mm == 0.0f);
   assert(strcmp(mech_status_line, "ARM: LIFTED 82mm") == 0);
 
-  /* Preset 2/5: Strafe left 1.50 m with Yaw lock */
+  /* Preset 2/6: Strafe left 1.50 m with Yaw lock */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 1U);
   RequestRunOrStopChassis();
@@ -338,17 +378,17 @@ int main(void)
   assert(!mech_busy);
   RunChassisOnce();
   assert(linear_moves == 1U && heading_captures == 1U);
-  assert(strcmp(chassis_status_line, "2/5 OK Y:+0.1d") == 0);
+  assert(strcmp(chassis_status_line, "2/6 OK Y:+0.1d") == 0);
 
-  /* Preset 3/5: Turn +90 deg */
+  /* Preset 3/6: Turn +90 deg */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 2U);
   RequestRunOrStopChassis();
   RunChassisOnce();
   assert(yaw_turns == 1U && heading_captures == 2U);
-  assert(strcmp(chassis_status_line, "3/5 OK Y:+90.0d") == 0);
+  assert(strcmp(chassis_status_line, "3/6 OK Y:+90.0d") == 0);
 
-  /* Preset 4/5: Closed-loop 1.00 m square (4 legs sharing single heading capture) */
+  /* Preset 4/6: Closed-loop 1.00 m square (4 legs sharing single heading capture) */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 3U);
   RequestRunOrStopChassis();
@@ -356,10 +396,10 @@ int main(void)
   assert(linear_moves == 5U && heading_captures == 3U);
   assert(strcmp(chassis_status_line, "SQR OK Y:+0.1d") == 0);
 
-  /* Preset 5/5: Material-center visual alignment (opens claw -90 first, signs, stale brake, settle) */
+  /* Preset 5/6: Material-center visual alignment (opens claw -90 first, signs, stale brake, settle) */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 4U);
-  assert(strcmp(chassis_status_line, "5/5 MAT ALIGN") == 0);
+  assert(strcmp(chassis_status_line, "5/6 MAT ALIGN") == 0);
   claw_open = 2;
   trace_len = 0U;
   mech_trace[0] = '\0';
@@ -374,6 +414,25 @@ int main(void)
   assert(drive_enables == 1U && heading_captures == 4U);
   assert(align_cmd_07 == 1U && align_cmd_14 == 1U && align_cmd_01 == 1U);
   assert(align_twists >= 3U && strcmp(chassis_status_line, "MAT ALIGN DONE!") == 0);
+
+  /* Preset 6/6: Ring_2 + black-line visual alignment (opens claw -90, sends 0x03+0x14, levels, aligns red, sends 0x01) */
+  SelectNextChassisPreset();
+  assert(chassis_preset_index == 5U);
+  assert(strcmp(chassis_status_line, "6/6 RING ALIGN") == 0);
+  claw_open = 2;
+  trace_len = 0U;
+  mech_trace[0] = '\0';
+  ring_align_mode = 1U;
+  ring_align_step = 0U;
+  align_cmd_03 = align_cmd_14 = align_cmd_01 = 0U;
+  now_ms = 9000U;
+  RequestRunOrStopChassis();
+  RunChassisOnce();
+  ring_align_mode = 0U;
+  assert(claw_open == 1 && strcmp(mech_trace, "O") == 0);
+  assert(drive_enables == 2U && heading_captures == 5U);
+  assert(align_cmd_03 == 1U && align_cmd_14 == 1U && align_cmd_01 == 1U);
+  assert(strcmp(chassis_status_line, "RING ALIGN DONE!") == 0);
   chassis_stops = 0U;
 
   RequestGlobalEstop();

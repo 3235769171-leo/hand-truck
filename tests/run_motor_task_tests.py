@@ -88,7 +88,17 @@ static unsigned ring_align_step;
 static ChassisTwist_t last_align_twist;
 static uint8_t last_align_accel;
 static int claw_open;
-static char mech_trace[16];
+static uint8_t full_flow_mode;
+static unsigned full_flow_02_count;
+static unsigned full_flow_turns;
+static float full_flow_drive_dx;
+static float full_flow_drive_yaw;
+static float full_flow_yaws[2];
+static unsigned full_flow_pan45;
+static unsigned full_flow_pan0;
+static float full_flow_last_lift_down;
+static float full_flow_last_lift_up;
+static char mech_trace[64];
 static unsigned trace_len;
 static UART_HandleTypeDef uart;
 static uint32_t now_ms;
@@ -105,6 +115,12 @@ HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *u, uint8_t *p, uint16_t 
   if (p[1] == 0x03) { assert(claw_open == 1 && servo_polls == 0); align_cmd_03++; return HAL_OK; }
   if (p[1] == 0x07) { assert(claw_open == 1 && servo_polls == 0); align_cmd_07++; return HAL_OK; }
   if (p[1] == 0x14) { align_cmd_14++; return HAL_OK; }
+  if (full_flow_mode != 0U) {
+    assert(p[1] == 0x02 && claw_open == 1 && servo_polls == 0);
+    full_flow_02_count++;
+    pending_reply = 1;
+    return HAL_OK;
+  }
   assert(p[1] == 0x02 && strcmp(mech_trace, "O") == 0);
   assert(claw_open == 1 && servo_polls == 0 && !g_mech.abort_requested);
   assert(++queries <= 2);
@@ -137,14 +153,14 @@ static void FeedSlots(uint8_t left, uint8_t down)
   for (unsigned i=0; i<sizeof(frame); ++i) { Vision_OnRxByte(frame[i]); }
 }
 
-static void Push(char c) { assert(trace_len < 15U); mech_trace[trace_len++] = c; mech_trace[trace_len] = '\0'; }
+static void Push(char c) { assert(trace_len < 63U); mech_trace[trace_len++] = c; mech_trace[trace_len] = '\0'; }
 static int xTaskNotifyGive(TaskHandle_t h) { assert(h != NULL); return pdTRUE; }
 static unsigned ulTaskNotifyTake(unsigned clear, uint32_t timeout)
 {
   assert(clear == pdTRUE);
   if (timeout == portMAX_DELAY) {
     if (top_waits++ != 0U) { longjmp(finished, 1); }
-  } else if (align_mode != 0U) {
+  } else if (align_mode != 0U && align_cmd_03 == 0U) {
     now_ms += timeout;
     align_step++;
     if (align_step == 1U) {
@@ -171,9 +187,10 @@ static unsigned ulTaskNotifyTake(unsigned clear, uint32_t timeout)
     now_ms += timeout;
     ring_align_step++;
     if (ring_align_step == 1U) {
+      /* Positive image line angle (+5 deg, down-right) requires CW turn (wz < 0). */
       FeedRing(10720U, 440U, 5.0f);
     } else if (ring_align_step == 2U) {
-      assert(last_align_twist.wz_radps > 0.0f &&
+      assert(last_align_twist.wz_radps < 0.0f &&
              last_align_twist.vx_mps == 0.0f &&
              last_align_twist.vy_mps == 0.0f);
       FeedRing(10720U, 440U, 0.2f);
@@ -201,17 +218,21 @@ static void vTaskDelay(uint32_t ticks)
   now_ms += ticks;
   if (pending_reply) {
     pending_reply = 0;
-    assert(strcmp(mech_trace, "O") == 0 && claw_open == 1);
-    RequestRunOrStopChassis();
-    assert(!chassis_busy);
-    switch (scenario) {
-      case DOWN_ONLY: FeedSlots(0, 3); break;
-      case EMPTY_THEN_BLUE: FeedSlots(4, queries == 1 ? 0 : 3); break;
-      case RED_TWICE: FeedSlots(4, 1); FeedSlots(4, 1); break;
-      case STALE: FeedSlots(4, 1); now_ms += 1000; break;
-      case INVALID: FeedSlots(7, 1); break;
-      case CANCEL: FeedSlots(4, 1); RequestGlobalEstop(); break;
-      default: break;
+    if (full_flow_mode != 0U) {
+      FeedSlots(0, (full_flow_02_count == 4U) ? 1 : 3);
+    } else {
+      assert(strcmp(mech_trace, "O") == 0 && claw_open == 1);
+      RequestRunOrStopChassis();
+      assert(!chassis_busy);
+      switch (scenario) {
+        case DOWN_ONLY: FeedSlots(0, 3); break;
+        case EMPTY_THEN_BLUE: FeedSlots(4, queries == 1 ? 0 : 3); break;
+        case RED_TWICE: FeedSlots(4, 1); FeedSlots(4, 1); break;
+        case STALE: FeedSlots(4, 1); now_ms += 1000; break;
+        case INVALID: FeedSlots(7, 1); break;
+        case CANCEL: FeedSlots(4, 1); RequestGlobalEstop(); break;
+        default: break;
+      }
     }
   }
   if (servo_polls > 0U && scenario == CANCEL_OPEN) { RequestGlobalEstop(); }
@@ -241,7 +262,7 @@ MechStatus_t Mech_TeachLiftDrop(MechController_t *c, const volatile uint8_t *sto
   assert(!chassis_busy);
   KeyPress(1U, 10);
   assert(*stop && !c->abort_requested);
-  assert(c->current.lift_mm == 82.0f);
+  assert(c->current.lift_mm == 90.0f);
   *drop = 55.5f;
   c->current.lift_mm = 26.5f;
   return MECH_OK;
@@ -249,10 +270,29 @@ MechStatus_t Mech_TeachLiftDrop(MechController_t *c, const volatile uint8_t *sto
 MechStatus_t Mech_MoveToSafe(MechController_t *c, const MechPose_t *t, uint32_t ms)
 {
   assert(c->homed == 1U && ms == 8000U);
+  if (full_flow_mode != 0U) {
+    if (fabsf(t->pan_deg - c->current.pan_deg) > 0.1f) {
+      assert(c->current.lift_mm >= 75.0f && t->lift_mm >= 75.0f);
+      if (fabsf(t->pan_deg - 45.0f) < 0.1f) { full_flow_pan45++; Push('>'); }
+      else if (fabsf(t->pan_deg - 0.0f) < 0.1f) { full_flow_pan0++; Push('<'); }
+      else { assert(0 && "unexpected pan target"); }
+    } else if (t->lift_mm < c->current.lift_mm) {
+      full_flow_last_lift_down = c->current.lift_mm - t->lift_mm;
+      assert(fabsf(full_flow_last_lift_down - 78.43f) < 0.02f);
+      Push(claw_open == 1 ? 'P' : 'D');
+    } else if (t->lift_mm > c->current.lift_mm) {
+      full_flow_last_lift_up = t->lift_mm - c->current.lift_mm;
+      assert(fabsf(full_flow_last_lift_up - 78.43f) < 0.02f);
+      assert(fabsf(full_flow_last_lift_up - full_flow_last_lift_down) < 0.01f);
+      Push(claw_open == 0 ? 'L' : 'R');
+    }
+    c->current = *t;
+    return MECH_OK;
+  }
   assert(t->pan_deg == c->current.pan_deg && t->ext_mm == c->current.ext_mm);
-  if (t->lift_mm == expected_height) { assert(claw_open == 1); Push('P'); }
-  else if (t->lift_mm == 82.0f && c->current.lift_mm == 26.5f && claw_open == 0 && trace_len == 0) { Push('U'); }
-  else if (t->lift_mm == 82.0f) { assert(claw_open == 0); Push('L'); }
+  if (fabsf(t->lift_mm - expected_height) < 0.02f) { assert(claw_open == 1); Push('P'); }
+  else if (t->lift_mm == 90.0f && c->current.lift_mm == 26.5f && claw_open == 0 && trace_len == 0) { Push('U'); }
+  else if (t->lift_mm == 90.0f) { assert(claw_open == 0); Push('L'); }
   else { assert(0 && "unexpected move target"); }
   c->current = *t;
   return MECH_OK;
@@ -275,11 +315,26 @@ float Chassis_ComputeYawRateCmd(const ChassisControlParams_t *p, float target, f
   (void)p; (void)target; (void)cur; (void)gz; (void)dt; (void)i_state; (void)turn;
   return 0.0f;
 }
+float Chassis_WrapDeg180(float angle_deg)
+{
+  while (angle_deg > 180.0f) { angle_deg -= 360.0f; }
+  while (angle_deg <= -180.0f) { angle_deg += 360.0f; }
+  return angle_deg;
+}
 ChassisStatus_t Chassis_CaptureHeadingZero(ChassisController_t *c)
 { heading_captures++; c->heading_zero_valid = 1U; c->last_yaw_rel_deg = 0.0f; return CHASSIS_OK; }
 ChassisStatus_t Chassis_UpdateImu(ChassisController_t *c) { (void)c; return CHASSIS_OK; }
 ChassisStatus_t Chassis_MoveLinear(ChassisController_t *c, float dx, float dy, float yaw, uint32_t ms)
 {
+  if (full_flow_mode != 0U) {
+    assert(c->heading_zero_valid == 1U && ms == 20000U);
+    full_flow_drive_dx = dx;
+    full_flow_drive_yaw = yaw;
+    assert(dy == 0.0f);
+    linear_moves++;
+    c->last_yaw_rel_deg = yaw;
+    return CHASSIS_OK;
+  }
   assert(c->heading_zero_valid == 1U && yaw == 0.0f && ms == 20000U);
   (void)dx; (void)dy;
   linear_moves++;
@@ -288,6 +343,13 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *c, float dx, float dy, f
 }
 ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *c, float yaw, uint32_t ms)
 {
+  if (full_flow_mode != 0U) {
+    assert(c->heading_zero_valid == 1U && ms == 8000U && full_flow_turns < 2U);
+    full_flow_yaws[full_flow_turns++] = yaw;
+    yaw_turns++;
+    c->last_yaw_rel_deg = yaw;
+    return CHASSIS_OK;
+  }
   assert(c->heading_zero_valid == 1U && yaw == 90.0f && ms == 8000U);
   yaw_turns++;
   c->last_yaw_rel_deg = 90.0f;
@@ -325,8 +387,8 @@ int main(void)
   KeyPress(1U, 10);
   RunMechOnce();
   assert(queries == 1 && !teaches && strcmp(mech_trace, "OPCL") == 0);
-  assert(g_mech.current.pan_deg == 0.0f && g_mech.current.lift_mm == 82.0f && g_mech.current.ext_mm == 0.0f);
-  assert(claw_open == 0 && strcmp(mech_status_line, "ARM: LIFTED 82mm") == 0);
+  assert(g_mech.current.pan_deg == 0.0f && g_mech.current.lift_mm == 90.0f && g_mech.current.ext_mm == 0.0f);
+  assert(claw_open == 0 && strcmp(mech_status_line, "ARM: LIFTED 90mm") == 0);
 
   /* A real long press and release starts calibration, never vision. */
   KeyPress(1U, 212);
@@ -339,7 +401,7 @@ int main(void)
   expected_height = 26.5f;
   KeyPress(1U, 10);
   RunMechOnce();
-  assert(!queries && strcmp(mech_trace,"U")==0 && g_mech.current.lift_mm==82.0f && g_mech.current.ext_mm==0.0f);
+  assert(!queries && strcmp(mech_trace,"U")==0 && g_mech.current.lift_mm==90.0f && g_mech.current.ext_mm==0.0f);
 
   FeedSlots(4, 3);
   now_ms = UINT32_MAX - 200;
@@ -367,10 +429,10 @@ int main(void)
   RequestMechZeroOrCycle();
   RunMechOnce();
   assert(queries == 1 && strcmp(mech_trace, "OPCL") == 0);
-  assert(claw_open == 0 && g_mech.current.lift_mm == 82.0f && g_mech.current.ext_mm == 0.0f);
-  assert(strcmp(mech_status_line, "ARM: LIFTED 82mm") == 0);
+  assert(claw_open == 0 && g_mech.current.lift_mm == 90.0f && g_mech.current.ext_mm == 0.0f);
+  assert(strcmp(mech_status_line, "ARM: LIFTED 90mm") == 0);
 
-  /* Preset 2/6: Strafe left 1.50 m with Yaw lock */
+  /* Preset 2/7: Strafe left 1.50 m with Yaw lock */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 1U);
   RequestRunOrStopChassis();
@@ -378,17 +440,17 @@ int main(void)
   assert(!mech_busy);
   RunChassisOnce();
   assert(linear_moves == 1U && heading_captures == 1U);
-  assert(strcmp(chassis_status_line, "2/6 OK Y:+0.1d") == 0);
+  assert(strcmp(chassis_status_line, "2/7 OK Y:+0.1d") == 0);
 
-  /* Preset 3/6: Turn +90 deg */
+  /* Preset 3/7: Turn +90 deg */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 2U);
   RequestRunOrStopChassis();
   RunChassisOnce();
   assert(yaw_turns == 1U && heading_captures == 2U);
-  assert(strcmp(chassis_status_line, "3/6 OK Y:+90.0d") == 0);
+  assert(strcmp(chassis_status_line, "3/7 OK Y:+90.0d") == 0);
 
-  /* Preset 4/6: Closed-loop 1.00 m square (4 legs sharing single heading capture) */
+  /* Preset 4/7: Closed-loop 1.00 m square (4 legs sharing single heading capture) */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 3U);
   RequestRunOrStopChassis();
@@ -396,10 +458,10 @@ int main(void)
   assert(linear_moves == 5U && heading_captures == 3U);
   assert(strcmp(chassis_status_line, "SQR OK Y:+0.1d") == 0);
 
-  /* Preset 5/6: Material-center visual alignment (opens claw -90 first, signs, stale brake, settle) */
+  /* Preset 5/7: Material-center visual alignment (opens claw -90 first, signs, stale brake, settle) */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 4U);
-  assert(strcmp(chassis_status_line, "5/6 MAT ALIGN") == 0);
+  assert(strcmp(chassis_status_line, "5/7 MAT ALIGN") == 0);
   claw_open = 2;
   trace_len = 0U;
   mech_trace[0] = '\0';
@@ -415,10 +477,10 @@ int main(void)
   assert(align_cmd_07 == 1U && align_cmd_14 == 1U && align_cmd_01 == 1U);
   assert(align_twists >= 3U && strcmp(chassis_status_line, "MAT ALIGN DONE!") == 0);
 
-  /* Preset 6/6: Ring_2 + black-line visual alignment (opens claw -90, sends 0x03+0x14, levels, aligns red, sends 0x01) */
+  /* Preset 6/7: Ring_2 + black-line visual alignment (opens claw -90, sends 0x03+0x14, levels, aligns red, sends 0x01) */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 5U);
-  assert(strcmp(chassis_status_line, "6/6 RING ALIGN") == 0);
+  assert(strcmp(chassis_status_line, "6/7 RING ALIGN") == 0);
   claw_open = 2;
   trace_len = 0U;
   mech_trace[0] = '\0';
@@ -433,6 +495,45 @@ int main(void)
   assert(drive_enables == 2U && heading_captures == 5U);
   assert(align_cmd_03 == 1U && align_cmd_14 == 1U && align_cmd_01 == 1U);
   assert(strcmp(chassis_status_line, "RING ALIGN DONE!") == 0);
+
+  /* Preset 7/7: Full autonomous flow */
+  SelectNextChassisPreset();
+  assert(chassis_preset_index == 6U);
+  assert(strcmp(chassis_status_line, "7/7 FULL FLOW") == 0);
+  /* Refuses cleanly if arm is not homed. */
+  g_mech.homed = 0U;
+  RequestRunOrStopChassis();
+  RunChassisOnce();
+  assert(strcmp(chassis_status_line, "FULL: HOME K1 FIRST") == 0);
+
+  /* Full run: mat align -> 3x (pick->same-dist lift->left 45->drop->pan 0) -> +90 -> 1.67m -> +90 -> ring align -> left 45 -> grab. */
+  g_mech.homed = 1U;
+  g_mech.current = (MechPose_t){0.0f, 90.0f, 0.0f};
+  pose_front_pick.lift_mm = 11.57f;
+  claw_open = 2;
+  trace_len = 0U;
+  mech_trace[0] = '\0';
+  full_flow_mode = 1U;
+  align_mode = 1U;
+  align_step = 0U;
+  ring_align_mode = 1U;
+  ring_align_step = 0U;
+  full_flow_02_count = full_flow_turns = full_flow_pan45 = full_flow_pan0 = 0U;
+  align_cmd_03 = align_cmd_07 = align_cmd_14 = align_cmd_01 = 0U;
+  now_ms = 12000U;
+  RequestRunOrStopChassis();
+  RunChassisOnce();
+  full_flow_mode = 0U;
+  align_mode = 0U;
+  ring_align_mode = 0U;
+  assert(align_cmd_07 == 1U && align_cmd_03 == 1U && align_cmd_14 == 2U && align_cmd_01 >= 6U);
+  assert(full_flow_02_count == 4U);
+  assert(full_flow_pan45 == 4U && full_flow_pan0 == 4U);
+  assert(full_flow_turns == 2U && fabsf(full_flow_yaws[0] - 90.0f) < 0.01f);
+  assert(fabsf(fabsf(full_flow_yaws[1]) - 180.0f) < 0.01f);
+  assert(fabsf(full_flow_drive_dx - 1.67f) < 0.001f && fabsf(full_flow_drive_yaw - 90.0f) < 0.01f);
+  assert(strcmp(mech_trace, "OPCL>O<OPCL>O<OPCL>O<O>OPCL<DOR") == 0);
+  assert(strcmp(chassis_status_line, "FULL FLOW DONE!") == 0);
   chassis_stops = 0U;
 
   RequestGlobalEstop();

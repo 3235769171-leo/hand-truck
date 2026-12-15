@@ -22,7 +22,7 @@
 
 #define KEY_GUIDE_LINE       "K1:ARM K2/3:IMU K4:!"
 #define MECH_INIT_PROMPT     "ARM: HOLD TOP -> K1"
-#define CHASSIS_INIT_PROMPT  "1/6 CL FWD 1.50m"
+#define CHASSIS_INIT_PROMPT  "1/7 CL FWD 1.50m"
 
 #define MECH_STEP_TIMEOUT_MS 8000U
 #define MECH_HOME_TIMEOUT_MS 5000U
@@ -70,7 +70,8 @@
  *       1..9999        : red refined center (eligible for final lock)
  *       >= 10000       : blue YOLO box center at (X - 10000, Y) (coarse only)
  *   VX_SIGN/VY_SIGN match MAT_ALIGN (current 180 deg rotated camera mount,
- *   forward_dir_bits {0,0,0,1}); WZ_SIGN=+1 matches CCW (+wz) verified by 3/6.
+ *   forward_dir_bits {0,0,0,1}); WZ_SIGN=-1 because +wz (CCW) increases
+ *   overhead image line angle atan2(dy, dx), so ANG > 0 requires wz < 0 (CW).
  */
 #define RING_ALIGN_BLUE_X_OFFSET       10000U
 #define RING_ALIGN_LINE_VALID_MAX_DEG  90.0f
@@ -78,7 +79,7 @@
 #define RING_ALIGN_RELEVEL_DEG         2.5f
 #define RING_ALIGN_LEVEL_SETTLE_COUNT  3U
 #define RING_ALIGN_KP_WZ               0.011f
-#define RING_ALIGN_WZ_SIGN             ( 1.0f)
+#define RING_ALIGN_WZ_SIGN             (-1.0f)
 #define RING_ALIGN_MIN_WZ_RADPS        0.025f
 #define RING_ALIGN_MAX_WZ_RADPS        0.13f
 
@@ -101,6 +102,13 @@
 #define RING_ALIGN_SETTLE_COUNT        4U
 #define RING_ALIGN_TIMEOUT_MS          30000U
 
+/* Full autonomous flow (7/7 FULL FLOW, triggered by K2 select + K3 start). */
+#define PICK_TRAVEL_MM                 78.43f
+#define FULL_FLOW_PICK_COUNT           3U
+#define FULL_FLOW_PAN_LEFT_DEG         45.0f
+#define FULL_FLOW_TURN_DEG             90.0f
+#define FULL_FLOW_DRIVE_M              1.67f
+
 typedef enum
 {
   MECH_KEY_NONE = 0U,
@@ -116,7 +124,8 @@ typedef enum
   CHASSIS_PRESET_TURN,
   CHASSIS_PRESET_SQUARE,
   CHASSIS_PRESET_MAT_ALIGN,
-  CHASSIS_PRESET_RING_ALIGN
+  CHASSIS_PRESET_RING_ALIGN,
+  CHASSIS_PRESET_FULL_FLOW
 } ChassisPresetKind_t;
 
 typedef struct
@@ -129,17 +138,18 @@ typedef struct
   float yaw_deg;
 } ChassisCalPreset_t;
 
-static const MechPose_t pose_home_safe  = {  0.0f,  82.0f,   8.0f};
-static MechPose_t pose_front_pick = {  0.0f, 11.57f,   0.0f};
+static const MechPose_t pose_home_safe  = {  0.0f, MECH_LIFT_MAX_MM,   8.0f};
+static MechPose_t pose_front_pick = {  0.0f, MECH_LIFT_MAX_MM - PICK_TRAVEL_MM, 0.0f};
 
 static const ChassisCalPreset_t chassis_presets[] =
 {
-  {"1/6 CL FWD 1.50m", "RUN 1/6 FWD (K3:ST)", CHASSIS_PRESET_LINEAR,     1.50f, 0.00f,  0.0f},
-  {"2/6 CL LFT 1.50m", "RUN 2/6 LFT (K3:ST)", CHASSIS_PRESET_LINEAR,     0.00f, 1.50f,  0.0f},
-  {"3/6 CL TURN +90d", "RUN 3/6 +90 (K3:ST)", CHASSIS_PRESET_TURN,       0.00f, 0.00f, 90.0f},
-  {"4/6 CL SQR 1.00m", "SQR 1/4 FWD 1.0m",    CHASSIS_PRESET_SQUARE,     1.00f, 0.00f,  0.0f},
-  {"5/6 MAT ALIGN",    "MAT: WAIT VIS...",    CHASSIS_PRESET_MAT_ALIGN,  0.00f, 0.00f,  0.0f},
-  {"6/6 RING ALIGN",   "S1: WAIT VIS...",     CHASSIS_PRESET_RING_ALIGN, 0.00f, 0.00f,  0.0f}
+  {"1/7 CL FWD 1.50m", "RUN 1/7 FWD (K3:ST)", CHASSIS_PRESET_LINEAR,     1.50f, 0.00f,  0.0f},
+  {"2/7 CL LFT 1.50m", "RUN 2/7 LFT (K3:ST)", CHASSIS_PRESET_LINEAR,     0.00f, 1.50f,  0.0f},
+  {"3/7 CL TURN +90d", "RUN 3/7 +90 (K3:ST)", CHASSIS_PRESET_TURN,       0.00f, 0.00f, 90.0f},
+  {"4/7 CL SQR 1.00m", "SQR 1/4 FWD 1.0m",    CHASSIS_PRESET_SQUARE,     1.00f, 0.00f,  0.0f},
+  {"5/7 MAT ALIGN",    "MAT: WAIT VIS...",    CHASSIS_PRESET_MAT_ALIGN,  0.00f, 0.00f,  0.0f},
+  {"6/7 RING ALIGN",   "S1: WAIT VIS...",     CHASSIS_PRESET_RING_ALIGN, 0.00f, 0.00f,  0.0f},
+  {"7/7 FULL FLOW",    "FULL: START...",      CHASSIS_PRESET_FULL_FLOW,  0.00f, 0.00f,  0.0f}
 };
 
 #define CHASSIS_PRESET_COUNT \
@@ -317,7 +327,20 @@ static void RequestRunOrStopChassis(void)
   {
     chassis_stop_requested = 1U;
     Chassis_RequestAbort(&g_chassis);
+    Mech_RequestAbort(&g_mech);
     notify = 1U;
+  }
+  else if ((chassis_busy == 0U) && (mech_busy != 0U))
+  {
+    taskEXIT_CRITICAL();
+    SetChassisStatus("CAR: WAIT ARM");
+    return;
+  }
+  else if ((chassis_busy == 0U) && teach_return_pending)
+  {
+    taskEXIT_CRITICAL();
+    SetChassisStatus("CAR: ARM K1 UP");
+    return;
   }
   taskEXIT_CRITICAL();
 
@@ -427,10 +450,10 @@ static void RunPickAndLiftCycle(void)
   status = RunServo1Blocking(Servo1_RequestRight12);
   if (status != MECH_OK) { ReportMechResult(status, ""); return; }
 
-  /* 4. Lift straight up to 82 mm and hold closed without retracting or turning. */
-  SetMechStatus("ARM 4/4 LIFT 82mm");
+  /* 4. Lift straight up 78.43 mm back to 90 mm and hold closed. */
+  SetMechStatus("ARM 4/4 LIFT 90mm");
   status = Mech_MoveToSafe(&g_mech, &lift_pose, MECH_STEP_TIMEOUT_MS);
-  ReportMechResult(status, "ARM: LIFTED 82mm");
+  ReportMechResult(status, "ARM: LIFTED 90mm");
 }
 
 /* One K1 request permits one in-place vertical pick-and-lift at DOWN. */
@@ -688,43 +711,46 @@ static float MatAlign_ComputeAxisPD(float err, float *prev_err,
   return raw;
 }
 
-static uint8_t OpenClawForChassisAlign(void)
+static uint8_t ChassisRunAborted(void)
+{
+  return ((chassis_estop_pending != 0U) || (chassis_stop_requested != 0U) ||
+          (g_chassis.abort_requested != 0U)) ? 1U : 0U;
+}
+
+static uint8_t RunServo1ForChassis(void (*request_fn)(void), const char *timeout_msg)
 {
   uint32_t waited_ms = 0U;
 
   while (Servo1_IsBusy() != 0U)
   {
-    if ((chassis_estop_pending != 0U) || (chassis_stop_requested != 0U) ||
-        (g_chassis.abort_requested != 0U))
+    if (ChassisRunAborted() != 0U)
     {
       return 0U;
     }
     if (waited_ms >= MECH_STEP_TIMEOUT_MS)
     {
-      SetChassisStatus("MAT: CLAW TIMEOUT");
+      SetChassisStatus(timeout_msg);
       return 0U;
     }
     vTaskDelay(pdMS_TO_TICKS(20U));
     waited_ms += 20U;
   }
 
-  if ((chassis_estop_pending != 0U) || (chassis_stop_requested != 0U) ||
-      (g_chassis.abort_requested != 0U))
+  if (ChassisRunAborted() != 0U)
   {
     return 0U;
   }
-  Servo1_RequestLeft90();
+  request_fn();
   waited_ms = 0U;
   while (Servo1_IsBusy() != 0U)
   {
-    if ((chassis_estop_pending != 0U) || (chassis_stop_requested != 0U) ||
-        (g_chassis.abort_requested != 0U))
+    if (ChassisRunAborted() != 0U)
     {
       return 0U;
     }
     if (waited_ms >= MECH_STEP_TIMEOUT_MS)
     {
-      SetChassisStatus("MAT: CLAW TIMEOUT");
+      SetChassisStatus(timeout_msg);
       return 0U;
     }
     vTaskDelay(pdMS_TO_TICKS(20U));
@@ -733,7 +759,12 @@ static uint8_t OpenClawForChassisAlign(void)
   return 1U;
 }
 
-static void RunChassisMatAlign(void)
+static uint8_t OpenClawForChassisAlign(void)
+{
+  return RunServo1ForChassis(Servo1_RequestLeft90, "MAT: CLAW TIMEOUT");
+}
+
+static uint8_t RunChassisMatAlign(void)
 {
   static const ChassisTwist_t zero_twist = {0.0f, 0.0f, 0.0f};
   uint8_t settle_count = 0U;
@@ -758,28 +789,28 @@ static void RunChassisMatAlign(void)
     {
       StopChassisImmediate();
     }
-    return;
+    return 0U;
   }
 
   status = Chassis_EnableDrive(&g_chassis);
   if (status != CHASSIS_OK)
   {
     ReportChassisError(status);
-    return;
+    return 0U;
   }
 
   Vision_ClearUpdatedFlags((uint8_t)(1U << VISION_RX_TURNTABLE));
   if (Vision_SendCmd(VISION_CMD_MATERIAL_ALIGN) != HAL_OK)
   {
     SetChassisStatus("MAT: VIS TX ERR");
-    return;
+    return 0U;
   }
   vTaskDelay(pdMS_TO_TICKS(20U));
   if (Vision_SendCmd(VISION_CMD_REPORT_CONT) != HAL_OK)
   {
     (void)Vision_SendCmd(VISION_CMD_IDLE);
     SetChassisStatus("MAT: VIS TX ERR");
-    return;
+    return 0U;
   }
   SetChassisStatus("MAT: WAIT VIS...");
 
@@ -800,7 +831,7 @@ static void RunChassisMatAlign(void)
     {
       (void)Vision_SendCmd(VISION_CMD_IDLE);
       StopChassisImmediate();
-      return;
+      return 0U;
     }
 
     if (elapsed_ms >= MAT_ALIGN_TIMEOUT_MS)
@@ -808,7 +839,7 @@ static void RunChassisMatAlign(void)
       (void)Vision_SendCmd(VISION_CMD_IDLE);
       Chassis_StopImmediate(&g_chassis);
       SetChassisStatus("MAT ALIGN TIMEOUT");
-      return;
+      return 0U;
     }
 
     status = Chassis_UpdateImu(&g_chassis);
@@ -817,7 +848,7 @@ static void RunChassisMatAlign(void)
       (void)Vision_SendCmd(VISION_CMD_IDLE);
       Chassis_StopImmediate(&g_chassis);
       ReportChassisError(status);
-      return;
+      return 0U;
     }
 
     Vision_GetData(&vis);
@@ -856,7 +887,7 @@ static void RunChassisMatAlign(void)
           (void)Vision_SendCmd(VISION_CMD_IDLE);
           Chassis_StopImmediate(&g_chassis);
           ReportChassisError(status);
-          return;
+          return 0U;
         }
         moving = 0U;
       }
@@ -866,7 +897,7 @@ static void RunChassisMatAlign(void)
         (void)Vision_SendCmd(VISION_CMD_IDLE);
         Chassis_StopImmediate(&g_chassis);
         SetChassisStatus("MAT ALIGN DONE!");
-        return;
+        return 1U;
       }
       SetChassisStatus("MAT: SETTLING...");
       continue;
@@ -895,7 +926,7 @@ static void RunChassisMatAlign(void)
       (void)Vision_SendCmd(VISION_CMD_IDLE);
       Chassis_StopImmediate(&g_chassis);
       ReportChassisError(status);
-      return;
+      return 0U;
     }
     moving = ((twist.vx_mps != 0.0f) || (twist.vy_mps != 0.0f) ||
               (twist.wz_radps != 0.0f)) ? 1U : 0U;
@@ -931,7 +962,7 @@ static float RingAlign_ApplyP(float err, float kp, float sign,
   return (err > 0.0f) ? (sign * mag) : (-sign * mag);
 }
 
-static void RunChassisRingAlign(void)
+static uint8_t RunChassisRingAlign(void)
 {
   static const ChassisTwist_t zero_twist = {0.0f, 0.0f, 0.0f};
   uint8_t stage = 0U; /* 0: level black line (wz only), 1: translate to ring_2 (vx+vy) */
@@ -958,28 +989,28 @@ static void RunChassisRingAlign(void)
     {
       StopChassisImmediate();
     }
-    return;
+    return 0U;
   }
 
   status = Chassis_EnableDrive(&g_chassis);
   if (status != CHASSIS_OK)
   {
     ReportChassisError(status);
-    return;
+    return 0U;
   }
 
   Vision_ClearUpdatedFlags((uint8_t)(1U << VISION_RX_RING));
   if (Vision_SendCmd(VISION_CMD_RING_EMPTY) != HAL_OK)
   {
     SetChassisStatus("RING: VIS TX ERR");
-    return;
+    return 0U;
   }
   vTaskDelay(pdMS_TO_TICKS(20U));
   if (Vision_SendCmd(VISION_CMD_REPORT_CONT) != HAL_OK)
   {
     (void)Vision_SendCmd(VISION_CMD_IDLE);
     SetChassisStatus("RING: VIS TX ERR");
-    return;
+    return 0U;
   }
   SetChassisStatus("S1: WAIT VIS...");
 
@@ -999,7 +1030,7 @@ static void RunChassisRingAlign(void)
     {
       (void)Vision_SendCmd(VISION_CMD_IDLE);
       StopChassisImmediate();
-      return;
+      return 0U;
     }
 
     if (elapsed_ms >= RING_ALIGN_TIMEOUT_MS)
@@ -1007,7 +1038,7 @@ static void RunChassisRingAlign(void)
       (void)Vision_SendCmd(VISION_CMD_IDLE);
       Chassis_StopImmediate(&g_chassis);
       SetChassisStatus("RING ALIGN TIMEOUT");
-      return;
+      return 0U;
     }
 
     Vision_GetData(&vis);
@@ -1062,7 +1093,7 @@ static void RunChassisRingAlign(void)
             (void)Vision_SendCmd(VISION_CMD_IDLE);
             Chassis_StopImmediate(&g_chassis);
             ReportChassisError(status);
-            return;
+            return 0U;
           }
           moving = 0U;
         }
@@ -1096,7 +1127,7 @@ static void RunChassisRingAlign(void)
         (void)Vision_SendCmd(VISION_CMD_IDLE);
         Chassis_StopImmediate(&g_chassis);
         ReportChassisError(status);
-        return;
+        return 0U;
       }
       moving = (wz != 0.0f) ? 1U : 0U;
       ang_x10 = (int32_t)((err_ang >= 0.0f) ?
@@ -1181,7 +1212,7 @@ static void RunChassisRingAlign(void)
             (void)Vision_SendCmd(VISION_CMD_IDLE);
             Chassis_StopImmediate(&g_chassis);
             ReportChassisError(status);
-            return;
+            return 0U;
           }
           moving = 0U;
         }
@@ -1193,7 +1224,7 @@ static void RunChassisRingAlign(void)
             (void)Vision_SendCmd(VISION_CMD_IDLE);
             Chassis_StopImmediate(&g_chassis);
             SetChassisStatus("RING ALIGN DONE!");
-            return;
+            return 1U;
           }
           SetChassisStatus("S2: SETTLING...");
         }
@@ -1224,7 +1255,7 @@ static void RunChassisRingAlign(void)
         (void)Vision_SendCmd(VISION_CMD_IDLE);
         Chassis_StopImmediate(&g_chassis);
         ReportChassisError(status);
-        return;
+        return 0U;
       }
       moving = ((twist.vx_mps != 0.0f) || (twist.vy_mps != 0.0f)) ? 1U : 0U;
 
@@ -1236,6 +1267,294 @@ static void RunChassisRingAlign(void)
       SetChassisStatus(diag);
     }
   }
+}
+
+static uint8_t FullFlow_AbortNow(void)
+{
+  if (ChassisRunAborted() != 0U)
+  {
+    (void)Vision_SendCmd(VISION_CMD_IDLE);
+    (void)Mech_EmergencyStop(&g_mech);
+    StopChassisImmediate();
+    return 1U;
+  }
+  return 0U;
+}
+
+static void FullFlow_ReportMechErr(MechStatus_t status)
+{
+  char diag[24];
+  if (status == MECH_ERR_ABORTED)
+  {
+    (void)Vision_SendCmd(VISION_CMD_IDLE);
+    (void)Mech_EmergencyStop(&g_mech);
+    StopChassisImmediate();
+    return;
+  }
+  (void)Vision_SendCmd(VISION_CMD_IDLE);
+  Chassis_StopImmediate(&g_chassis);
+  if (status == MECH_ERR_OUT_OF_RANGE)
+  {
+    SetChassisStatus("FULL: ARM RANGE ERR");
+  }
+  else
+  {
+    (void)snprintf(diag, sizeof(diag), "FULL M%u E%u F%02X",
+                   (unsigned int)g_mech.fault_motor,
+                   (unsigned int)status,
+                   (unsigned int)g_mech.fault_flags);
+    SetChassisStatus(diag);
+  }
+}
+
+static uint8_t FullFlow_WaitMaterialInBox(const char *tag)
+{
+  char msg[24];
+
+  (void)snprintf(msg, sizeof(msg), "%s: WAIT MAT...", tag);
+  SetChassisStatus(msg);
+
+  for (;;)
+  {
+    VisionData_t vis;
+    uint32_t started;
+    uint32_t now;
+
+    if (FullFlow_AbortNow() != 0U) { return 0U; }
+
+    Vision_ClearUpdatedFlags((uint8_t)(1U << VISION_RX_MATERIAL_COLOR));
+    if (Vision_SendCmd(VISION_CMD_MATERIAL_COLOR) != HAL_OK)
+    {
+      SetChassisStatus("FULL: VIS TX ERR");
+      return 0U;
+    }
+
+    started = HAL_GetTick();
+    do
+    {
+      vTaskDelay(pdMS_TO_TICKS(10U));
+      Vision_GetData(&vis);
+      now = HAL_GetTick();
+    } while ((vis.mat_updated == 0U) && (ChassisRunAborted() == 0U) &&
+             ((uint32_t)(now - started) < VISION_REPLY_TIMEOUT_MS));
+
+    if (FullFlow_AbortNow() != 0U) { return 0U; }
+
+    if ((vis.mat_updated == 0U) ||
+        ((uint32_t)(now - vis.mat_updated_ms) > VISION_REPLY_MAX_AGE_MS))
+    {
+      (void)Vision_SendCmd(VISION_CMD_IDLE);
+      SetChassisStatus("FULL: VIS TIMEOUT");
+      return 0U;
+    }
+    if ((vis.mat_left > VISION_COLOR_LIGHT_BLUE) ||
+        (vis.mat_right > VISION_COLOR_LIGHT_BLUE) ||
+        (vis.mat_down > VISION_COLOR_LIGHT_BLUE))
+    {
+      (void)Vision_SendCmd(VISION_CMD_IDLE);
+      SetChassisStatus("FULL: VIS INVALID");
+      return 0U;
+    }
+    if (vis.mat_down == VISION_COLOR_EMPTY)
+    {
+      continue;
+    }
+    (void)Vision_SendCmd(VISION_CMD_IDLE);
+    return 1U;
+  }
+}
+
+static uint8_t FullFlow_GrabReturnSameDist(const MechPose_t *work_pose,
+                                           const char *tag)
+{
+  MechPose_t down_pose = *work_pose;
+  MechStatus_t mstat;
+  char msg[24];
+
+  down_pose.lift_mm = work_pose->lift_mm - PICK_TRAVEL_MM;
+
+  /* 1. Descend straight down to calibrated pick height. */
+  (void)snprintf(msg, sizeof(msg), "%s: DOWN", tag);
+  SetChassisStatus(msg);
+  mstat = Mech_MoveToSafe(&g_mech, &down_pose, MECH_STEP_TIMEOUT_MS);
+  if (mstat != MECH_OK) { FullFlow_ReportMechErr(mstat); return 0U; }
+  if (FullFlow_AbortNow() != 0U) { return 0U; }
+
+  /* 2. Close claw (+12 deg). */
+  (void)snprintf(msg, sizeof(msg), "%s: GRIP", tag);
+  SetChassisStatus(msg);
+  if (RunServo1ForChassis(Servo1_RequestRight12, "FULL: CLAW TIMEOUT") == 0U)
+  {
+    if (FullFlow_AbortNow() != 0U) { return 0U; }
+    return 0U;
+  }
+
+  /* 3. Ascend exact same vertical distance back to work_pose->lift_mm. */
+  (void)snprintf(msg, sizeof(msg), "%s: UP", tag);
+  SetChassisStatus(msg);
+  mstat = Mech_MoveToSafe(&g_mech, work_pose, MECH_STEP_TIMEOUT_MS);
+  if (mstat != MECH_OK) { FullFlow_ReportMechErr(mstat); return 0U; }
+  if (FullFlow_AbortNow() != 0U) { return 0U; }
+  return 1U;
+}
+
+static void RunFullFlow(void)
+{
+  MechPose_t base_pose;
+  MechPose_t drop_pose;
+  MechStatus_t mstat;
+  ChassisStatus_t cstat;
+  uint8_t i;
+  float yaw1;
+  float yaw2;
+  char tag[8];
+  char msg[24];
+
+  if (g_mech.homed == 0U)
+  {
+    SetChassisStatus("FULL: HOME K1 FIRST");
+    return;
+  }
+
+  base_pose = g_mech.current;
+  base_pose.lift_mm = MECH_LIFT_MAX_MM;
+  drop_pose = base_pose;
+  drop_pose.pan_deg = base_pose.pan_deg + FULL_FLOW_PAN_LEFT_DEG;
+
+  if ((drop_pose.pan_deg > MECH_PAN_MAX_DEG) ||
+      (drop_pose.pan_deg < MECH_PAN_MIN_DEG))
+  {
+    SetChassisStatus("FULL: ARM POSE ERR");
+    return;
+  }
+
+  g_mech.abort_requested = 0U;
+  g_chassis.abort_requested = 0U;
+
+  /* Ensure M6 starts at 90.00 mm so every pick descends & ascends 78.43 mm. */
+  if (fabsf(g_mech.current.lift_mm - base_pose.lift_mm) > 0.05f)
+  {
+    SetChassisStatus("FULL: LIFT 90mm");
+    mstat = Mech_MoveToSafe(&g_mech, &base_pose, MECH_STEP_TIMEOUT_MS);
+    if (mstat != MECH_OK) { FullFlow_ReportMechErr(mstat); return; }
+    if (FullFlow_AbortNow() != 0U) { return; }
+  }
+
+  /* Phase 1: Align chassis to turntable material first, then grab/drop 3 materials. */
+  if (RunChassisMatAlign() == 0U) { return; }
+  if (FullFlow_AbortNow() != 0U) { return; }
+
+  for (i = 0U; i < FULL_FLOW_PICK_COUNT; i++)
+  {
+    (void)snprintf(tag, sizeof(tag), "P%u/3", (unsigned int)(i + 1U));
+
+    if (i > 0U)
+    {
+      (void)snprintf(msg, sizeof(msg), "%s: OPEN", tag);
+      SetChassisStatus(msg);
+      if (RunServo1ForChassis(Servo1_RequestLeft90, "FULL: CLAW TIMEOUT") == 0U)
+      {
+        (void)FullFlow_AbortNow();
+        return;
+      }
+    }
+
+    if (FullFlow_WaitMaterialInBox(tag) == 0U) { return; }
+    if (FullFlow_GrabReturnSameDist(&base_pose, tag) == 0U) { return; }
+
+    /* Turn arm left 45 deg and release material onto tray. */
+    (void)snprintf(msg, sizeof(msg), "%s: PAN +45", tag);
+    SetChassisStatus(msg);
+    mstat = Mech_MoveToSafe(&g_mech, &drop_pose, MECH_STEP_TIMEOUT_MS);
+    if (mstat != MECH_OK) { FullFlow_ReportMechErr(mstat); return; }
+    if (FullFlow_AbortNow() != 0U) { return; }
+
+    (void)snprintf(msg, sizeof(msg), "%s: DROP", tag);
+    SetChassisStatus(msg);
+    if (RunServo1ForChassis(Servo1_RequestLeft90, "FULL: CLAW TIMEOUT") == 0U)
+    {
+      (void)FullFlow_AbortNow();
+      return;
+    }
+
+    /* Return arm to base pan (0 deg) for next pick / clear camera before driving. */
+    (void)snprintf(msg, sizeof(msg), "%s: PAN 0", tag);
+    SetChassisStatus(msg);
+    mstat = Mech_MoveToSafe(&g_mech, &base_pose, MECH_STEP_TIMEOUT_MS);
+    if (mstat != MECH_OK) { FullFlow_ReportMechErr(mstat); return; }
+    if (FullFlow_AbortNow() != 0U) { return; }
+  }
+
+  /* Phase 2: Gyro +90 deg -> straight 1.67 m -> gyro +90 deg. */
+  SetChassisStatus("FULL: TURN +90 (1)");
+  cstat = Chassis_UpdateImu(&g_chassis);
+  if (cstat != CHASSIS_OK) { ReportChassisError(cstat); return; }
+  yaw1 = Chassis_WrapDeg180(g_chassis.last_yaw_rel_deg + FULL_FLOW_TURN_DEG);
+  cstat = Chassis_TurnToYaw(&g_chassis, yaw1, CHASSIS_TURN_TIMEOUT);
+  if (cstat != CHASSIS_OK) { ReportChassisError(cstat); return; }
+  if (FullFlow_AbortNow() != 0U) { return; }
+
+  SetChassisStatus("FULL: DRIVE 1.67m");
+  cstat = Chassis_MoveLinear(&g_chassis, FULL_FLOW_DRIVE_M, 0.0f,
+                             yaw1, CHASSIS_MOVE_TIMEOUT);
+  if (cstat != CHASSIS_OK) { ReportChassisError(cstat); return; }
+  if (FullFlow_AbortNow() != 0U) { return; }
+
+  SetChassisStatus("FULL: TURN +90 (2)");
+  cstat = Chassis_UpdateImu(&g_chassis);
+  if (cstat != CHASSIS_OK) { ReportChassisError(cstat); return; }
+  yaw2 = Chassis_WrapDeg180(g_chassis.last_yaw_rel_deg + FULL_FLOW_TURN_DEG);
+  cstat = Chassis_TurnToYaw(&g_chassis, yaw2, CHASSIS_TURN_TIMEOUT);
+  if (cstat != CHASSIS_OK) { ReportChassisError(cstat); return; }
+  if (FullFlow_AbortNow() != 0U) { return; }
+
+  /* Phase 3: Enable ring_2 recognition and align using black line + ring_2 center. */
+  if (RunChassisRingAlign() == 0U) { return; }
+  if (FullFlow_AbortNow() != 0U) { return; }
+
+  /* Phase 4: Turn arm left 45 deg and grab directly when material is in DOWN box (no chassis move). */
+  SetChassisStatus("FINAL: PAN +45");
+  mstat = Mech_MoveToSafe(&g_mech, &drop_pose, MECH_STEP_TIMEOUT_MS);
+  if (mstat != MECH_OK) { FullFlow_ReportMechErr(mstat); return; }
+  if (FullFlow_AbortNow() != 0U) { return; }
+
+  if (RunServo1ForChassis(Servo1_RequestLeft90, "FULL: CLAW TIMEOUT") == 0U)
+  {
+    (void)FullFlow_AbortNow();
+    return;
+  }
+  if (FullFlow_WaitMaterialInBox("FINAL") == 0U) { return; }
+  if (FullFlow_GrabReturnSameDist(&drop_pose, "FINAL") == 0U) { return; }
+
+  /* Phase 5: Turn arm back to 0 deg over ring_2, descend 78.43 mm, place, and ascend 78.43 mm. */
+  SetChassisStatus("PLACE: PAN 0");
+  mstat = Mech_MoveToSafe(&g_mech, &base_pose, MECH_STEP_TIMEOUT_MS);
+  if (mstat != MECH_OK) { FullFlow_ReportMechErr(mstat); return; }
+  if (FullFlow_AbortNow() != 0U) { return; }
+
+  {
+    MechPose_t place_down = base_pose;
+    place_down.lift_mm = base_pose.lift_mm - PICK_TRAVEL_MM;
+
+    SetChassisStatus("PLACE: DOWN");
+    mstat = Mech_MoveToSafe(&g_mech, &place_down, MECH_STEP_TIMEOUT_MS);
+    if (mstat != MECH_OK) { FullFlow_ReportMechErr(mstat); return; }
+    if (FullFlow_AbortNow() != 0U) { return; }
+
+    SetChassisStatus("PLACE: DROP");
+    if (RunServo1ForChassis(Servo1_RequestLeft90, "FULL: CLAW TIMEOUT") == 0U)
+    {
+      (void)FullFlow_AbortNow();
+      return;
+    }
+
+    SetChassisStatus("PLACE: UP");
+    mstat = Mech_MoveToSafe(&g_mech, &base_pose, MECH_STEP_TIMEOUT_MS);
+    if (mstat != MECH_OK) { FullFlow_ReportMechErr(mstat); return; }
+    if (FullFlow_AbortNow() != 0U) { return; }
+  }
+
+  SetChassisStatus("FULL FLOW DONE!");
 }
 
 static void RunChassisPreset(uint8_t preset_index)
@@ -1269,12 +1588,17 @@ static void RunChassisPreset(uint8_t preset_index)
 
   if (preset->kind == CHASSIS_PRESET_MAT_ALIGN)
   {
-    RunChassisMatAlign();
+    (void)RunChassisMatAlign();
     return;
   }
   if (preset->kind == CHASSIS_PRESET_RING_ALIGN)
   {
-    RunChassisRingAlign();
+    (void)RunChassisRingAlign();
+    return;
+  }
+  if (preset->kind == CHASSIS_PRESET_FULL_FLOW)
+  {
+    RunFullFlow();
     return;
   }
 

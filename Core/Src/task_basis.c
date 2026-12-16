@@ -892,7 +892,7 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
   const float entry_yaw = hold_yaw;
   float lock_yaw = hold_yaw;
   uint8_t leveling = ring;
-  uint8_t line_calibrated = 0U, line_settle = 0U, imu_trimming = 0U;
+  uint8_t line_settle = 0U, imu_trimming = 0U;
   uint8_t stable = 0U, coarse_stable = 0U, moving = 0U, have_sample = 0U;
   uint8_t prev_x = 0U, prev_y = 0U, success = 0U;
   float old_x = 0.0f, old_y = 0.0f;
@@ -998,9 +998,7 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
     }
     have_sample = 1U;
     last_sample = sample;
-    /* At RAW turntable, the field border line is occluded by the disc and thin;
-     * rely on WT61 IMU lock + end-trim (MAT: IMU LEVEL). At ROUGH/STORE (ring=1),
-     * use the unobstructed black line to level the chassis and update yaw_offset. */
+    /* RAW turntable (ring=0) uses WT61 IMU only; ROUGH/STORE (ring=1) uses black line + yaw_offset. */
     line_yaw = ring ? vis.ring_yaw_deg : 999.0f;
     line_valid = (ring && isfinite(line_yaw) &&
                   fabsf(line_yaw) <= RING_ALIGN_LINE_VALID_MAX_DEG) ? 1U : 0U;
@@ -1033,43 +1031,17 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
         goto apply;
       }
     }
-    else if (line_valid)
-    {
-      imu_trimming = 0U;
-      if (!leveling)
-      {
-        if (!line_calibrated)
-        {
-          leveling = 1U;
-          line_settle = stable = 0U;
-        }
-        else if (fabsf(line_yaw) > RING_ALIGN_RELEVEL_DEG ||
-                 (inside && fabsf(line_yaw) > RING_ALIGN_LEVEL_DEADZONE_DEG))
-        {
-          leveling = 1U;
-          line_settle = stable = 0U;
-          SetChassisStatus("MAT -> RE-LEVEL");
-          goto apply;
-        }
-      }
-    }
-    else if (leveling)
-    {
-      /* Turntable border line vanished; fall back smoothly to IMU lock_yaw. */
-      leveling = line_settle = 0U;
-    }
 
     if (leveling)
     {
-      /* Stage 1 allows a line without a visible label/material. No translation here. */
+      /* Stage 1 (ROUGH/STORE only) allows a line without a visible ring. No translation here. */
       if (fabsf(line_yaw) <= RING_ALIGN_LEVEL_DEADZONE_DEG)
       {
         if (++line_settle >= RING_ALIGN_LEVEL_SETTLE_COUNT)
         {
           leveling = line_settle = stable = 0U;
-          line_calibrated = 1U;
           lock_yaw = g_chassis.last_yaw_rel_deg;
-          SetChassisStatus(ring ? "S1 OK -> S2 RING" : "S1 OK -> MAT");
+          SetChassisStatus("S1 OK -> S2 RING");
         }
         else { SetChassisStatus("S1: LEVELING..."); }
       }
@@ -1090,7 +1062,7 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
       SetChassisStatus(ring ? "S2: WAIT RING2..." : "MAT: WAIT VIS...");
       goto apply;
     }
-    if (!ring && !line_valid)
+    if (!ring)
     {
       if (!imu_trimming &&
           ((inside && fabsf(imu_yaw_err) > MAT_ALIGN_IMU_DEADZONE_DEG) ||
@@ -1190,7 +1162,7 @@ finish:
   if (ChassisRunAborted()) { SetChassisStatus("CAR: STOPPED"); return 0U; }
   if (status != CHASSIS_OK) { ReportChassisError(status); return 0U; }
   if (!success) { SetChassisStatus(reason ? reason : "ALIGN: STOP"); return 0U; }
-  last_align_line_locked = (ring || line_calibrated) ? 1U : 0U;
+  last_align_line_locked = ring ? 1U : 0U;
   SetChassisStatus(ring ? "RING ALIGN DONE!" : "MAT ALIGN DONE!");
   return 1U;
 }

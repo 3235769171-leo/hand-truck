@@ -23,7 +23,7 @@
 
 #define KEY_GUIDE_LINE       "K1:ARM K2/3:IMU K4:!"
 #define MECH_INIT_PROMPT     "ARM: HOLD TOP -> K1"
-#define CHASSIS_INIT_PROMPT  "1/17 CL FWD 1.50m"
+#define CHASSIS_INIT_PROMPT  "1/20 CL FWD 1.50m"
 
 #define MECH_STEP_TIMEOUT_MS 8000U
 #define MECH_HOME_TIMEOUT_MS 5000U
@@ -61,6 +61,10 @@
 #define MAT_ALIGN_STALE_MS      350U
 #define MAT_ALIGN_SETTLE_COUNT  4U
 #define MAT_ALIGN_TIMEOUT_MS    30000U
+#define MAT_ALIGN_IMU_DEADZONE_DEG 0.60f
+#define MAT_ALIGN_IMU_RELEVEL_DEG  2.50f
+#define MAT_ALIGN_IMU_KP_WZ        CHASSIS_DEFAULT_YAW_KP
+#define MAT_ALIGN_IMU_MIN_WZ_RADPS CHASSIS_DEFAULT_MIN_TURN_WZ
 
 /*
  * Two-stage ring_2 + black-line visual alignment (consumes CC 03 X Y ANG DD):
@@ -102,6 +106,7 @@
 #define RING_ALIGN_LOOP_MS             50U
 #define RING_ALIGN_STALE_MS            350U
 #define RING_ALIGN_SETTLE_COUNT        4U
+#define RING_ALIGN_COARSE_SETTLE_COUNT 10U
 #define RING_ALIGN_TIMEOUT_MS          30000U
 
 /* Full autonomous flow (7/17 FULL FLOW, triggered by K2 select + K3 start). */
@@ -137,7 +142,10 @@ typedef enum
   CHASSIS_PRESET_CAL_TRAY,
   CHASSIS_PRESET_CAL_ROUGH_PUT,
   CHASSIS_PRESET_CAL_ROUGH_GET,
-  CHASSIS_PRESET_CAL_STORE
+  CHASSIS_PRESET_CAL_STORE,
+  CHASSIS_PRESET_TEST_ARM,
+  CHASSIS_PRESET_SCAN_BUS,
+  CHASSIS_PRESET_M4_EMM
 } ChassisPresetKind_t;
 
 typedef struct
@@ -155,23 +163,26 @@ static MechPose_t pose_front_pick = {  0.0f, MECH_LIFT_MAX_MM - PICK_TRAVEL_MM, 
 
 static const ChassisCalPreset_t chassis_presets[] =
 {
-  {"1/17 CL FWD 1.50m", "RUN 1/17 FWD (K3:ST)", CHASSIS_PRESET_LINEAR,     1.50f, 0.00f,  0.0f},
-  {"2/17 CL LFT 1.50m", "RUN 2/17 LFT (K3:ST)", CHASSIS_PRESET_LINEAR,     0.00f, 1.50f,  0.0f},
-  {"3/17 4W TURN +90d", "RUN 3/17 4W (K3:ST)",  CHASSIS_PRESET_TURN,       0.00f, 0.00f, 90.0f},
-  {"4/17 CL SQR 1.00m", "SQR 1/4 FWD 1.0m",    CHASSIS_PRESET_SQUARE,     1.00f, 0.00f,  0.0f},
-  {"5/17 MAT ALIGN",    "MAT: WAIT VIS...",    CHASSIS_PRESET_MAT_ALIGN,  0.00f, 0.00f,  0.0f},
-  {"6/17 RING ALIGN",   "S1: WAIT VIS...",     CHASSIS_PRESET_RING_ALIGN, 0.00f, 0.00f,  0.0f},
-  {"7/17 FULL FLOW",    "FULL: START...",      CHASSIS_PRESET_FULL_FLOW,  0.00f, 0.00f,  0.0f},
-  {"8/17 MAP Z1 DOWN",  "Z1",                  CHASSIS_PRESET_MAP_ZONE1,  0.00f, 0.00f,  0.0f},
-  {"9/17 MAP Z2 UP",    "Z2",                  CHASSIS_PRESET_MAP_ZONE2,  0.00f, 0.00f,  0.0f},
-  {"10/17 VIS Z1 DOWN", "V1", CHASSIS_PRESET_VIS_ZONE1,       0.0f, 0.0f, 0.0f},
-  {"11/17 VIS Z2 UP",   "V2", CHASSIS_PRESET_VIS_ZONE2,       0.0f, 0.0f, 0.0f},
-  {"12/17 RUN Z1 DOWN", "A1", CHASSIS_PRESET_MATCH_ZONE1,     0.0f, 0.0f, 0.0f},
-  {"13/17 RUN Z2 UP",   "A2", CHASSIS_PRESET_MATCH_ZONE2,     0.0f, 0.0f, 0.0f},
-  {"14/17 CAL TRAY GET", "CT", CHASSIS_PRESET_CAL_TRAY,       0.0f, 0.0f, 0.0f},
-  {"15/17 CAL ROUGH PUT","CP", CHASSIS_PRESET_CAL_ROUGH_PUT,  0.0f, 0.0f, 0.0f},
-  {"16/17 CAL ROUGH GET","CG", CHASSIS_PRESET_CAL_ROUGH_GET,  0.0f, 0.0f, 0.0f},
-  {"17/17 CAL STORE PUT","CS", CHASSIS_PRESET_CAL_STORE,      0.0f, 0.0f, 0.0f}
+  {"1/20 CL FWD 1.50m", "RUN 1/20 FWD (K3:ST)", CHASSIS_PRESET_LINEAR,     1.50f, 0.00f,  0.0f},
+  {"2/20 CL LFT 1.50m", "RUN 2/20 LFT (K3:ST)", CHASSIS_PRESET_LINEAR,     0.00f, 1.50f,  0.0f},
+  {"3/20 4W TURN +90d", "RUN 3/20 4W (K3:ST)",  CHASSIS_PRESET_TURN,       0.00f, 0.00f, 90.0f},
+  {"4/20 CL SQR 1.00m", "SQR 1/4 FWD 1.0m",    CHASSIS_PRESET_SQUARE,     1.00f, 0.00f,  0.0f},
+  {"5/20 MAT ALIGN",    "MAT: WAIT VIS...",    CHASSIS_PRESET_MAT_ALIGN,  0.00f, 0.00f,  0.0f},
+  {"6/20 RING ALIGN",   "S1: WAIT VIS...",     CHASSIS_PRESET_RING_ALIGN, 0.00f, 0.00f,  0.0f},
+  {"7/20 FULL FLOW",    "FULL: START...",      CHASSIS_PRESET_FULL_FLOW,  0.00f, 0.00f,  0.0f},
+  {"8/20 MAP Z1 DOWN",  "Z1",                  CHASSIS_PRESET_MAP_ZONE1,  0.00f, 0.00f,  0.0f},
+  {"9/20 MAP Z2 UP",    "Z2",                  CHASSIS_PRESET_MAP_ZONE2,  0.00f, 0.00f,  0.0f},
+  {"10/20 VIS Z1 DOWN", "V1", CHASSIS_PRESET_VIS_ZONE1,       0.0f, 0.0f, 0.0f},
+  {"11/20 VIS Z2 UP",   "V2", CHASSIS_PRESET_VIS_ZONE2,       0.0f, 0.0f, 0.0f},
+  {"12/20 RUN Z1 DOWN", "A1", CHASSIS_PRESET_MATCH_ZONE1,     0.0f, 0.0f, 0.0f},
+  {"13/20 RUN Z2 UP",   "A2", CHASSIS_PRESET_MATCH_ZONE2,     0.0f, 0.0f, 0.0f},
+  {"14/20 CAL TRAY GET", "CT", CHASSIS_PRESET_CAL_TRAY,       0.0f, 0.0f, 0.0f},
+  {"15/20 CAL ROUGH PUT","CP", CHASSIS_PRESET_CAL_ROUGH_PUT,  0.0f, 0.0f, 0.0f},
+  {"16/20 CAL ROUGH GET","CG", CHASSIS_PRESET_CAL_ROUGH_GET,  0.0f, 0.0f, 0.0f},
+  {"17/20 CAL STORE PUT","CS", CHASSIS_PRESET_CAL_STORE,      0.0f, 0.0f, 0.0f},
+  {"18/20 TEST PICK/PUT","TP", CHASSIS_PRESET_TEST_ARM,       0.0f, 0.0f, 0.0f},
+  {"19/20 SCAN MOTOR ID","SC", CHASSIS_PRESET_SCAN_BUS,       0.0f, 0.0f, 0.0f},
+  {"20/20 M5 -> EMM FW", "EM", CHASSIS_PRESET_M4_EMM,         0.0f, 0.0f, 0.0f}
 };
 
 #define CHASSIS_PRESET_COUNT \
@@ -182,9 +193,7 @@ static QueueHandle_t oled_payload_queue;
 
 /* Upper mechanism (USART2 + Servo1) state. */
 static MatchCalibration_t match_cal = MATCH_CAL_DEFAULTS;
-static volatile uint8_t match_cal_active;
-static volatile uint8_t match_cal_key;
-/* In CAL 16 the key scan task latches a release. A fresh press is required
+/* In CAL 14-17 the key scan task latches a release. A fresh press is required
  * after a stop, including a release during the motor acknowledgement. */
 static volatile uint8_t jog_ready;
 static volatile uint8_t jog_held;
@@ -786,15 +795,17 @@ static uint8_t RunServo1ForChassis(void (*request_fn)(void), const char *timeout
     waited_ms += 20U;
   }
 
-  /* A stop must not slip between the last check and arming the servo. */
-  taskENTER_CRITICAL();
+  /* Avoid calling xTaskNotifyGive inside a critical section. */
   if (ChassisRunAborted() != 0U)
   {
-    taskEXIT_CRITICAL();
     return 0U;
   }
   request_fn();
-  taskEXIT_CRITICAL();
+  if (ChassisRunAborted() != 0U)
+  {
+    Servo1_RequestHold();
+    return 0U;
+  }
   waited_ms = 0U;
   while (Servo1_IsBusy() != 0U)
   {
@@ -842,6 +853,8 @@ static float RingAlign_ApplyP(float err, float kp, float sign,
   return (err > 0.0f) ? (sign * mag) : (-sign * mag);
 }
 
+static uint8_t last_align_line_locked;
+
 /* One alignment controller for bench presets and linked stops. Each fresh
  * camera sample can contribute at most ONE settle count. */
 static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_claw,
@@ -859,8 +872,11 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
   const float dead_y = ring ? RING_ALIGN_DEADZONE_Y_PX : MAT_ALIGN_DEADZONE_Y_PX;
   const float min_v = ring ? RING_ALIGN_MIN_VEL_MPS : MAT_ALIGN_MIN_VEL_MPS;
   const float max_v = ring ? RING_ALIGN_MAX_VEL_MPS : MAT_ALIGN_MAX_VEL_MPS;
+  const float entry_yaw = hold_yaw;
+  float lock_yaw = hold_yaw;
   uint8_t leveling = ring;
-  uint8_t stable = 0U, moving = 0U, have_sample = 0U;
+  uint8_t line_calibrated = 0U, line_settle = 0U, imu_trimming = 0U;
+  uint8_t stable = 0U, coarse_stable = 0U, moving = 0U, have_sample = 0U;
   uint8_t prev_x = 0U, prev_y = 0U, success = 0U;
   float old_x = 0.0f, old_y = 0.0f;
   float commanded_speed = 0.0f, commanded_turn = 0.0f;
@@ -870,6 +886,7 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
   VisionData_t vis;
   const char *reason = NULL;
 
+  last_align_line_locked = 0U;
   if (ChassisRunAborted()) { StopChassisImmediate(); return 0U; }
   g_chassis.fault_motor = 0U;
   g_chassis.yaw_err_int_deg_s = 0.0f;
@@ -909,8 +926,8 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
   {
     ChassisTwist_t cmd = {0.0f, 0.0f, 0.0f};
     uint32_t now, sample;
-    float dt, err_x, err_y, px, py;
-    uint8_t valid, coarse, inside, line_valid;
+    float dt, err_x, err_y, px, py, line_yaw, imu_yaw_err;
+    uint8_t valid, coarse, px_valid, inside, line_valid;
     char diag[24];
 
     (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(period));
@@ -929,7 +946,7 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
     if (status != CHASSIS_OK) { break; }
     if (linked && ((path_m >= MATCH_ADJUST_PATH_M) ||
                    (rotation_deg >= MATCH_ADJUST_YAW_DEG) ||
-                   (fabsf(Chassis_WrapDeg180(g_chassis.last_yaw_rel_deg - hold_yaw)) >
+                   (fabsf(Chassis_WrapDeg180(g_chassis.last_yaw_rel_deg - entry_yaw)) >
                     MATCH_ADJUST_YAW_DEG)))
     {
       reason = "ALIGN: LIMIT";
@@ -949,7 +966,8 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
         (linked && moving && (uint32_t)(now - sample) > 150U))
     {
       leveling = ring;
-      stable = 0U;
+      imu_trimming = 0U;
+      line_settle = stable = coarse_stable = 0U;
       SetChassisStatus(ring ? "S1: WAIT VIS..." : "MAT: WAIT VIS...");
       goto apply;
     }
@@ -957,80 +975,149 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
     /* Reset the streak even if a new packet arrived just before a late poll. */
     if (have_sample && (uint32_t)(sample - last_sample) > stale)
     {
-      stable = prev_x = prev_y = 0U;
+      line_settle = stable = coarse_stable = prev_x = prev_y = 0U;
+      imu_trimming = 0U;
       leveling = ring;
     }
     have_sample = 1U;
     last_sample = sample;
-    line_valid = (isfinite(vis.ring_yaw_deg) &&
-                  fabsf(vis.ring_yaw_deg) <= RING_ALIGN_LINE_VALID_MAX_DEG) ? 1U : 0U;
+    line_yaw = ring ? vis.ring_yaw_deg : vis.turntable_yaw_deg;
+    line_valid = (isfinite(line_yaw) &&
+                  fabsf(line_yaw) <= RING_ALIGN_LINE_VALID_MAX_DEG) ? 1U : 0U;
     coarse = (ring && vis.ring_x >= RING_ALIGN_BLUE_X_OFFSET) ? 1U : 0U;
     px = ring ? (float)vis.ring_x - (coarse ? (float)RING_ALIGN_BLUE_X_OFFSET : 0.0f)
               : (float)vis.turntable_x;
     py = ring ? (float)vis.ring_y : (float)vis.turntable_y;
+    px_valid = (px >= 1.0f && px < 1280.0f && py >= 1.0f && py < 720.0f) ? 1U : 0U;
     err_x = target_x - px;
     err_y = target_y - py;
-    inside = (fabsf(err_x) <= dead_x && fabsf(err_y) <= dead_y) ? 1U : 0U;
+    inside = (px_valid && fabsf(err_x) <= dead_x && fabsf(err_y) <= dead_y) ? 1U : 0U;
+    imu_yaw_err = Chassis_WrapDeg180(lock_yaw - g_chassis.last_yaw_rel_deg);
 
-    if (ring && !line_valid)
+    if (ring)
     {
-      leveling = 1U;
-      stable = 0U;
-      SetChassisStatus("S1: WAIT LINE...");
-      goto apply;
+      if (!line_valid)
+      {
+        leveling = 1U;
+        line_settle = stable = coarse_stable = 0U;
+        SetChassisStatus("S1: WAIT LINE...");
+        goto apply;
+      }
+      if (!leveling &&
+          (fabsf(line_yaw) > RING_ALIGN_RELEVEL_DEG ||
+           (inside && fabsf(line_yaw) > RING_ALIGN_LEVEL_DEADZONE_DEG)))
+      {
+        leveling = 1U;
+        line_settle = stable = coarse_stable = 0U;
+        SetChassisStatus("S2 -> RE-LEVEL");
+        goto apply;
+      }
     }
-    if (ring && !leveling &&
-        (fabsf(vis.ring_yaw_deg) > RING_ALIGN_RELEVEL_DEG ||
-         (inside && fabsf(vis.ring_yaw_deg) > RING_ALIGN_LEVEL_DEADZONE_DEG)))
+    else if (line_valid)
     {
-      leveling = 1U;
-      stable = 0U;
-      SetChassisStatus("S2 -> RE-LEVEL");
-      goto apply;
+      imu_trimming = 0U;
+      if (!leveling)
+      {
+        if (!line_calibrated)
+        {
+          leveling = 1U;
+          line_settle = stable = 0U;
+        }
+        else if (fabsf(line_yaw) > RING_ALIGN_RELEVEL_DEG ||
+                 (inside && fabsf(line_yaw) > RING_ALIGN_LEVEL_DEADZONE_DEG))
+        {
+          leveling = 1U;
+          line_settle = stable = 0U;
+          SetChassisStatus("MAT -> RE-LEVEL");
+          goto apply;
+        }
+      }
     }
+    else if (leveling)
+    {
+      /* Turntable border line vanished; fall back smoothly to IMU lock_yaw. */
+      leveling = line_settle = 0U;
+    }
+
     if (leveling)
     {
-      /* Stage 1 allows a line without a visible label. No translation here. */
-      if (fabsf(vis.ring_yaw_deg) <= RING_ALIGN_LEVEL_DEADZONE_DEG)
+      /* Stage 1 allows a line without a visible label/material. No translation here. */
+      if (fabsf(line_yaw) <= RING_ALIGN_LEVEL_DEADZONE_DEG)
       {
-        if (++stable >= RING_ALIGN_LEVEL_SETTLE_COUNT)
+        if (++line_settle >= RING_ALIGN_LEVEL_SETTLE_COUNT)
         {
-          leveling = stable = 0U;
-          SetChassisStatus("S1 OK -> S2 RING");
+          leveling = line_settle = stable = 0U;
+          line_calibrated = 1U;
+          lock_yaw = g_chassis.last_yaw_rel_deg;
+          SetChassisStatus(ring ? "S1 OK -> S2 RING" : "S1 OK -> MAT");
         }
         else { SetChassisStatus("S1: LEVELING..."); }
       }
       else
       {
-        stable = 0U;
-        cmd.wz_radps = RingAlign_ApplyP(vis.ring_yaw_deg, RING_ALIGN_KP_WZ,
+        line_settle = 0U;
+        cmd.wz_radps = RingAlign_ApplyP(line_yaw, RING_ALIGN_KP_WZ,
             RING_ALIGN_WZ_SIGN, RING_ALIGN_LEVEL_DEADZONE_DEG,
             RING_ALIGN_MIN_WZ_RADPS, RING_ALIGN_MAX_WZ_RADPS);
         SetChassisStatus("S1: TURN TO LINE");
       }
       goto apply;
     }
-    if (px < 1.0f || px >= 1280.0f || py < 1.0f || py >= 720.0f)
+    if (!px_valid)
     {
-      stable = 0U;
+      imu_trimming = 0U;
+      stable = coarse_stable = 0U;
       SetChassisStatus(ring ? "S2: WAIT RING2..." : "MAT: WAIT VIS...");
       goto apply;
+    }
+    if (!ring && !line_valid)
+    {
+      if (!imu_trimming &&
+          ((inside && fabsf(imu_yaw_err) > MAT_ALIGN_IMU_DEADZONE_DEG) ||
+           (fabsf(imu_yaw_err) > MAT_ALIGN_IMU_RELEVEL_DEG)))
+      {
+        imu_trimming = 1U;
+        stable = 0U;
+      }
+      if (imu_trimming)
+      {
+        if (fabsf(imu_yaw_err) <= MAT_ALIGN_IMU_DEADZONE_DEG)
+        {
+          imu_trimming = 0U;
+        }
+        else
+        {
+          stable = 0U;
+          cmd.wz_radps = RingAlign_ApplyP(imu_yaw_err,
+              MAT_ALIGN_IMU_KP_WZ, 1.0f,
+              MAT_ALIGN_IMU_DEADZONE_DEG, MAT_ALIGN_IMU_MIN_WZ_RADPS,
+              RING_ALIGN_MAX_WZ_RADPS);
+          SetChassisStatus("MAT: IMU LEVEL");
+          goto apply;
+        }
+      }
     }
     if (inside)
     {
       if (coarse)
       {
         stable = 0U;
-        SetChassisStatus("S2: WAIT RED...");
+        SetChassisStatus("S2: COARSE OK...");
+        if (++coarse_stable >= RING_ALIGN_COARSE_SETTLE_COUNT)
+        {
+          success = 1U;
+          break;
+        }
       }
       else
       {
+        coarse_stable = 0U;
         SetChassisStatus(ring ? "S2: SETTLING..." : "MAT: SETTLING...");
         if (++stable >= required) { success = 1U; break; }
       }
       goto apply;
     }
-    stable = 0U;
+    stable = coarse_stable = 0U;
     cmd.vx_mps = MatAlign_ComputeAxisPD(err_x, &old_x, &prev_x,
         ring ? RING_ALIGN_KP_VX : MAT_ALIGN_KP_VX, ring ? RING_ALIGN_KD_VX : MAT_ALIGN_KD_VX,
         ring ? RING_ALIGN_VX_SIGN : MAT_ALIGN_VX_SIGN, dead_x, min_v, max_v);
@@ -1039,7 +1126,7 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
         ring ? RING_ALIGN_VY_SIGN : MAT_ALIGN_VY_SIGN, dead_y, min_v, max_v);
     if (!ring)
     {
-      cmd.wz_radps = Chassis_ComputeYawRateCmd(&g_chassis.params, hold_yaw,
+      cmd.wz_radps = Chassis_ComputeYawRateCmd(&g_chassis.params, lock_yaw,
           g_chassis.last_yaw_rel_deg, g_chassis.last_gz_clean_dps,
           (float)period * 0.001f, &g_chassis.yaw_err_int_deg_s, 0U);
     }
@@ -1083,6 +1170,7 @@ finish:
   if (ChassisRunAborted()) { SetChassisStatus("CAR: STOPPED"); return 0U; }
   if (status != CHASSIS_OK) { ReportChassisError(status); return 0U; }
   if (!success) { SetChassisStatus(reason ? reason : "ALIGN: STOP"); return 0U; }
+  last_align_line_locked = (ring || line_calibrated) ? 1U : 0U;
   SetChassisStatus(ring ? "RING ALIGN DONE!" : "MAT ALIGN DONE!");
   return 1U;
 }
@@ -1120,38 +1208,45 @@ static uint8_t MatchClaw(uint8_t close)
   return 1U;
 }
 
-/* Deep automatic travel is permitted only for a locally confirmed value. */
-static float taught_rough_mm;
+/* All four station vertical travels may exceed 85 mm while moving M6 only. */
 static uint8_t MatchPose(float pan, float down)
 {
   const MechPose_t target = {pan, MECH_LIFT_MAX_MM - down, 0.0f};
   MechStatus_t status;
+  const uint8_t deep_target = (down > MECH_LIFT_MAX_MM - MECH_LIFT_MIN_MM);
+  const uint8_t deep_current = (g_mech.current.lift_mm < MECH_LIFT_MIN_MM);
   if (ChassisRunAborted() || g_mech.abort_requested) { return 0U; }
-  uint8_t deep = (down > MECH_LIFT_MAX_MM - MECH_LIFT_MIN_MM);
-  if (deep && (pan != 0.0f || g_mech.current.pan_deg != 0.0f ||
-               g_mech.current.ext_mm != 0.0f || !isfinite(taught_rough_mm) ||
-               down > taught_rough_mm || fabsf(down - taught_rough_mm) > 0.001f ||
-               !Match_ValidHeight(MATCH_ROUGH_PICK, down)))
+  if (deep_target || deep_current)
   {
-    SetMechStatus("ARM: BAD TRAVEL");
-    return 0U;
+    const float cur_down = MECH_LIFT_MAX_MM - g_mech.current.lift_mm;
+    const float bound = deep_target ? down : cur_down;
+    if (fabsf(pan - g_mech.current.pan_deg) > 0.05f ||
+        fabsf(pan) >= MECH_REAR_ZONE_ABS_DEG ||
+        fabsf(g_mech.current.ext_mm) > 0.05f ||
+        (down != 0.0f && !Match_ValidHeight(MATCH_ROUGH_PICK, down)) ||
+        (deep_current && down != 0.0f))
+    {
+      SetMechStatus("ARM: BAD TRAVEL");
+      return 0U;
+    }
+    SetMechStatus(down > 0.0f ? "ARM: DOWN" : "ARM: UP");
+    status = Mech_RoughVertical(&g_mech, down, bound);
   }
-  if (!deep && down != 0.0f && !Match_ValidTravel(down))
+  else
   {
-    SetMechStatus("ARM: BAD TRAVEL");
-    return 0U;
+    if (down != 0.0f && !Match_ValidTravel(down))
+    {
+      SetMechStatus("ARM: BAD TRAVEL");
+      return 0U;
+    }
+    if (down > 0.0f) { SetMechStatus("ARM: DOWN"); }
+    else if (g_mech.current.lift_mm < MECH_LIFT_MAX_MM - 0.05f)
+    {
+      SetMechStatus("ARM: UP");
+    }
+    else { SetMechStatus(pan > 0.0f ? "ARM: TRAY +45" : "ARM: FRONT 0"); }
+    status = Mech_MoveToSafe(&g_mech, &target, MECH_STEP_TIMEOUT_MS);
   }
-  if (down > 0.0f) { SetMechStatus("ARM: DOWN"); }
-  else if (g_mech.current.lift_mm < MECH_LIFT_MAX_MM - 0.05f)
-  {
-    SetMechStatus("ARM: UP");
-  }
-  else { SetMechStatus(pan > 0.0f ? "ARM: TRAY +45" : "ARM: FRONT 0"); }
-  if (deep || (down == 0.0f && g_mech.current.lift_mm < MECH_LIFT_MIN_MM))
-  {
-    status = Mech_RoughVertical(&g_mech, down, taught_rough_mm);
-  }
-  else { status = Mech_MoveToSafe(&g_mech, &target, MECH_STEP_TIMEOUT_MS); }
   if (status != MECH_OK)
   {
     ReportMechResult(status, "");
@@ -1251,7 +1346,7 @@ static uint8_t MatchOwnsArm(ChassisPresetKind_t kind)
   return (kind == CHASSIS_PRESET_MATCH_ZONE1 || kind == CHASSIS_PRESET_MATCH_ZONE2 ||
           kind == CHASSIS_PRESET_CAL_TRAY || kind == CHASSIS_PRESET_CAL_ROUGH_PUT ||
           kind == CHASSIS_PRESET_CAL_ROUGH_GET || kind == CHASSIS_PRESET_CAL_STORE ||
-          kind == CHASSIS_PRESET_FULL_FLOW) ? 1U : 0U;
+          kind == CHASSIS_PRESET_TEST_ARM || kind == CHASSIS_PRESET_FULL_FLOW) ? 1U : 0U;
 }
 
 static uint8_t MatchReady(void)
@@ -1278,19 +1373,24 @@ static void ShowRoughDrop(float mm)
   SetMechStatus(line);
 }
 
-/* Never infer distance from time. Keep the live reading and final result
+/* Hold-to-lower calibration shared by CAL 14-17 (all allow > 85 mm).
+ * Never infer distance from time. Keep the live reading and final result
  * referenced to home even after several independent jogs. */
-static void JogRoughPick(void)
+static void MeasureMatchHeight(MatchHeight_t which)
 {
+  char prompt[24];
   float distance = 0.0f;
   float increment = 0.0f;
   MechStatus_t status;
+  const float pan = (which == MATCH_TRAY_PICK) ? MATCH_TRAY_PAN_DEG : 0.0f;
   uint8_t limit = 0U;
   uint8_t accepted = 0U;
-  if (!MatchReady()) { return; }
-  if (!MatchClaw(0U) || !MatchPose(0.0f, 0.0f)) { goto fail; }
+  if ((unsigned int)which >= MATCH_HEIGHT_COUNT || !MatchReady()) { return; }
+  if (!MatchClaw(0U) || !MatchPose(pan, 0.0f)) { goto fail; }
   ShowRoughDrop(0.0f);
-  SetChassisStatus("16 HOLD K2 DOWN");
+  (void)snprintf(prompt, sizeof(prompt), "%u HOLD K2 DOWN",
+                 (unsigned int)(14U + (unsigned int)which));
+  SetChassisStatus(prompt);
   taskENTER_CRITICAL();
   jog_confirm = 0U;
   jog_stop = 1U;
@@ -1323,10 +1423,10 @@ static void JogRoughPick(void)
     }
     distance = MECH_LIFT_MAX_MM - g_mech.current.lift_mm;
     limit = (status == MECH_ERR_DROP_LIMIT);
-    accepted = !limit && distance > 0.05f && Match_ValidHeight(MATCH_ROUGH_PICK, distance);
+    accepted = !limit && distance > 0.05f && Match_ValidHeight(which, distance);
     ShowRoughDrop(distance);
     SetChassisStatus(limit ? "LIMIT K1 UP NO SAVE" :
-                     (accepted ? "K2 DOWN K1 SAVE+UP" : "16 HOLD K2 DOWN"));
+                     (accepted ? "K2 DOWN K1 SAVE+UP" : prompt));
     taskENTER_CRITICAL();
     jog_stop = 1U;
     jog_held = 0U;
@@ -1343,11 +1443,11 @@ static void JogRoughPick(void)
     if (status != MECH_OK) { ReportMechResult(status, ""); }
     goto fail;
   }
+  if (pan != 0.0f && !MatchPose(0.0f, 0.0f)) { goto fail; }
   taskENTER_CRITICAL();
   if (accepted && !ChassisRunAborted())
   {
-    taught_rough_mm = distance;
-    match_cal.travel_mm[MATCH_ROUGH_PICK] = distance;
+    match_cal.travel_mm[which] = distance;
   }
   taskEXIT_CRITICAL();
   if (ChassisRunAborted()) { goto fail; }
@@ -1362,66 +1462,228 @@ fail:
   SetChassisStatus("CAL STOP K1 HOME");
 }
 
-/* K3 starts a selected CAL item. At the slow descent, a new K1 press
- * stops M6, measures the encoder and holds. Another K1 returns to TOP.
- * Save only after a successful return. K3/K4 cancel without accepting data. */
-static void MeasureMatchHeight(MatchHeight_t which)
+/* Standalone in-place arm verification (18/18 TEST PICK/PUT):
+ * Place 1 material straight ahead (0 deg, turntable height) and clear front
+ * during the 2s pause after Step 1 so Steps 2-4 can lower 180.40 mm to ground.
+ * Step 1: RAW pick (78.43) -> lift -> pan +45 -> drop on tray -> pan 0
+ * Step 2: pan +45 -> 14 TRAY GET (78.43) -> pan 0 -> 15 ROUGH PUT (180.40)
+ * Step 3: 16 ROUGH GET (180.40) -> lift -> pan +45 -> drop on tray -> pan 0
+ * Step 4: pan +45 -> 14 TRAY GET (78.43) -> pan 0 -> 17 STORE PUT (180.40) */
+static void RunArmPickPlaceTest(void)
 {
-  char line[24];
-  float travel = 0.0f;
-  uint32_t hundredths;
-  MechStatus_t status;
-  const float pan = (which == MATCH_TRAY_PICK) ? MATCH_TRAY_PAN_DEG : 0.0f;
-  const char *name = Match_HeightName(which);
-  uint8_t accepted = 0U;
-  if (which == MATCH_ROUGH_PICK) { JogRoughPick(); return; }
-  if ((unsigned int)which >= MATCH_HEIGHT_COUNT || !MatchReady()) { return; }
-  if (!MatchClaw(0U) || !MatchPose(pan, 0.0f)) { goto fault; }
-  SetChassisStatus("CAL: K1 STOP DOWN");
-  SetMechStatus(name);
-  taskENTER_CRITICAL();
-  match_cal_key = 0U;
-  match_cal_active = 1U;
-  taskEXIT_CRITICAL();
-  status = Mech_TeachLiftDrop(&g_mech, &match_cal_key, &travel);
-  if (ChassisRunAborted()) { goto fault; }
-  if (status != MECH_OK && status != MECH_ERR_DROP_LIMIT && status != MECH_ERR_DROP_CANCELLED)
+  const float *mm = match_cal.travel_mm;
+  unsigned int i;
+
+  if (!MatchReady()) { return; }
+  if (!Match_ValidTravel(MATCH_RAW_PICK_MM))
   {
-    ReportMechResult(status, "");
-    goto fault;
+    SetChassisStatus("TEST: BAD HEIGHT");
+    return;
   }
-  if (status == MECH_OK && Match_ValidTravel(travel))
+  for (i = 0U; i < MATCH_HEIGHT_COUNT; ++i)
   {
-    accepted = 1U;
-    hundredths = (uint32_t)(travel * 100.0f + 0.5f);
-    (void)snprintf(line, sizeof(line), "%s %lu.%02lu", name,
-                   (unsigned long)(hundredths / 100U), (unsigned long)(hundredths % 100U));
-    SetMechStatus(line);
+    if (!Match_ValidHeight((MatchHeight_t)i, mm[i]))
+    {
+      SetChassisStatus("TEST: BAD HEIGHT");
+      return;
+    }
   }
-  else { SetMechStatus("CAL: NOT SAVED"); }
-  match_cal_key = 0U;
-  SetChassisStatus("K1 UP / K3 CANCEL");
-  while (!match_cal_key && !ChassisRunAborted()) { vTaskDelay(pdMS_TO_TICKS(10U)); }
-  match_cal_active = 0U;
-  if (ChassisRunAborted() || !MatchPose(pan, 0.0f) ||
-      (pan != 0.0f && !MatchPose(0.0f, 0.0f))) { goto fault; }
-  if (accepted)
+
+  /* 1. Pick straight ahead (0 deg, 78.43 mm), lift to top, pan +45 to drop on tray, return 0. */
+  SetChassisStatus("T1/4 RAW->TRAY");
+  if (!MatchClaw(0U) || !MatchPose(0.0f, MATCH_RAW_PICK_MM) || !MatchClaw(1U) ||
+      !MatchPose(0.0f, 0.0f) || !MatchPose(MATCH_TRAY_PAN_DEG, 0.0f) ||
+      !MatchClaw(0U) || !MatchPose(0.0f, 0.0f))
   {
-    taskENTER_CRITICAL();
-    if (!ChassisRunAborted()) { match_cal.travel_mm[which] = travel; }
-    taskEXIT_CRITICAL();
-    if (ChassisRunAborted()) { goto fault; }
-    SetMechStatus(line);
-    SetChassisStatus("CAL OK (RAM)");
+    goto fail;
   }
-  else { SetChassisStatus("CAL NOT SAVED"); }
+  SetChassisStatus("T1 OK CLEAR 2s");
+  if (!MatchPause(2000U)) { goto fail; }
+
+  /* 2. Pan +45 to pick from tray (14), return 0, place onto ground (15). */
+  SetChassisStatus("T2/4 TRAY->RGH");
+  if (!MatchPose(MATCH_TRAY_PAN_DEG, 0.0f) ||
+      !MatchPose(MATCH_TRAY_PAN_DEG, mm[MATCH_TRAY_PICK]) || !MatchClaw(1U) ||
+      !MatchPose(MATCH_TRAY_PAN_DEG, 0.0f) || !MatchPose(0.0f, 0.0f) ||
+      !MatchPose(0.0f, mm[MATCH_ROUGH_PLACE]) || !MatchClaw(0U) ||
+      !MatchPose(0.0f, 0.0f) || !MatchPause(MATCH_PROCESS_WAIT_MS))
+  {
+    goto fail;
+  }
+
+  /* 3. Pick back up from ground (16), lift, pan +45 to drop on tray, return 0. */
+  SetChassisStatus("T3/4 RGH->TRAY");
+  if (!MatchPose(0.0f, mm[MATCH_ROUGH_PICK]) || !MatchClaw(1U) ||
+      !MatchPose(0.0f, 0.0f) || !MatchPose(MATCH_TRAY_PAN_DEG, 0.0f) ||
+      !MatchClaw(0U) || !MatchPose(0.0f, 0.0f) || !MatchPause(MATCH_PROCESS_WAIT_MS))
+  {
+    goto fail;
+  }
+
+  /* 4. Re-pick from tray (14) and place onto ground (17). */
+  SetChassisStatus("T4/4 TRAY->STR");
+  if (!MatchPose(MATCH_TRAY_PAN_DEG, 0.0f) ||
+      !MatchPose(MATCH_TRAY_PAN_DEG, mm[MATCH_TRAY_PICK]) || !MatchClaw(1U) ||
+      !MatchPose(MATCH_TRAY_PAN_DEG, 0.0f) || !MatchPose(0.0f, 0.0f) ||
+      !MatchPose(0.0f, mm[MATCH_STORE_PLACE]) || !MatchClaw(0U) ||
+      !MatchPose(0.0f, 0.0f))
+  {
+    goto fail;
+  }
+
+  SetMechStatus("ARM: TOP, FRONT");
+  SetChassisStatus("TEST PICK/PUT OK");
   return;
 
-fault:
-  match_cal_active = 0U;
+fail:
   Servo1_RequestHold();
-  (void)Mech_EmergencyStop(&g_mech);
-  SetChassisStatus("CAL STOP K1 HOME");
+  if (g_mech.homed)
+  {
+    (void)Mech_EmergencyStop(&g_mech);
+    SetMechStatus("ARM STOP K1:HOME");
+  }
+  if (ChassisRunAborted()) { SetChassisStatus("CAR: STOPPED"); }
+}
+
+/* Read-only UART address scan (19/19 SCAN MOTOR ID):
+ * Sends 0x3A read-status across addresses 1..32 on USART3 (chassis wheels) and
+ * 1..16 on USART2 (arm axes), displaying online IDs on the ST7735 OLED lines. */
+static void ScanMotorBusToLine(MotorId_t bus_motor, const char *prefix,
+                               uint8_t max_addr, char out[24])
+{
+  uint8_t found[16];
+  uint8_t first_flags = 0U;
+  uint8_t count = 0U;
+  uint8_t addr;
+
+  for (addr = 1U; addr <= max_addr; addr++)
+  {
+    uint8_t flags = 0U;
+    if (ChassisRunAborted())
+    {
+      (void)snprintf(out, 24U, "%s: ABORTED", prefix);
+      return;
+    }
+    if (Motor_UART_ProbeAddress(bus_motor, addr, &flags, 20U) == HAL_OK)
+    {
+      if (count == 0U) { first_flags = flags; }
+      if (count < (uint8_t)(sizeof(found) / sizeof(found[0])))
+      {
+        found[count] = addr;
+      }
+      count++;
+    }
+  }
+
+  if (count == 0U)
+  {
+    (void)snprintf(out, 24U, "%s: NONE (0)", prefix);
+  }
+  else if (count == 1U)
+  {
+    (void)snprintf(out, 24U, "%s: ID=%u F=%02X", prefix,
+                   (unsigned int)found[0], (unsigned int)first_flags);
+  }
+  else
+  {
+    size_t pos = (size_t)snprintf(out, 24U, "%s:", prefix);
+    uint8_t i;
+    uint8_t shown = (count < (uint8_t)(sizeof(found) / sizeof(found[0]))) ?
+                    count : (uint8_t)(sizeof(found) / sizeof(found[0]));
+    for (i = 0U; i < shown && pos < 20U; i++)
+    {
+      int n = snprintf(&out[pos], 24U - pos, " %u", (unsigned int)found[i]);
+      if (n <= 0 || (pos + (size_t)n) >= 21U) { break; }
+      pos += (size_t)n;
+    }
+  }
+}
+
+static void RunMotorBusScan(void)
+{
+  char u3_line[24] = {0};
+  char u2_line[24] = {0};
+
+  SetChassisStatus("SCAN U3 (1..32)...");
+  ScanMotorBusToLine(MOTOR_ID_1, "U3", 32U, u3_line);
+  SetChassisStatus(u3_line);
+  if (ChassisRunAborted()) { return; }
+
+  SetMechStatus("SCAN U2 (1..16)...");
+  ScanMotorBusToLine(MOTOR_ID_5, "U2", 16U, u2_line);
+  SetMechStatus(u2_line);
+}
+
+static void FormatLastRxHex(const char *tag, char out[24])
+{
+  uint8_t rx[8] = {0U};
+  HAL_StatusTypeDef rx_st = HAL_TIMEOUT;
+  uint8_t len = Motor_UART_GetLastRx(rx, sizeof(rx), &rx_st);
+
+  if (len == 0U)
+  {
+    (void)snprintf(out, 24U, "%s RX:TIMEOUT", tag);
+    return;
+  }
+  if (len > 4U) { len = 4U; }
+  {
+    size_t pos = (size_t)snprintf(out, 24U, "%s RX:", tag);
+    uint8_t i;
+    for (i = 0U; i < len && pos < 21U; i++)
+    {
+      int n = snprintf(&out[pos], 24U - pos, (i == 0U) ? "%02X" : " %02X",
+                       (unsigned int)rx[i]);
+      if (n <= 0 || (pos + (size_t)n) >= 24U) { break; }
+      pos += (size_t)n;
+    }
+  }
+}
+
+/* Switch M5 (USART2 addr 1, pan motor) from X firmware to Emm firmware
+ * (01 D5 69 01 01 6B), wait 350 ms, then probe status (0x3A) and safe 0-RPM
+ * Emm speed (0xF6). */
+static void RunSwitchM4ToEmm(void)
+{
+  char detail[24] = {0};
+  uint8_t flags = 0U;
+  HAL_StatusTypeDef st;
+
+  SetChassisStatus("M5->EMM: SEND D5...");
+  SetMechStatus("WAIT M5 REPLY...");
+
+  st = Motor_UART_SetFirmwareType(MOTOR_ID_5, 1U, 1U);
+  if (st != HAL_OK)
+  {
+    FormatLastRxHex("D5", detail);
+    SetChassisStatus("M5 D5 ERR (NO EMM)");
+    SetMechStatus(detail);
+    return;
+  }
+
+  vTaskDelay(pdMS_TO_TICKS(350U));
+  if (ChassisRunAborted()) { return; }
+
+  st = Motor_UART_ProbeAddress(MOTOR_ID_5, 1U, &flags, 40U);
+  if (Motor_UART_SetSpeed(MOTOR_ID_5, 0U, 0U, 0U, 0U) == HAL_OK)
+  {
+    SetChassisStatus("M5->EMM OK! F6:OK");
+    if (st == HAL_OK)
+    {
+      (void)snprintf(detail, sizeof(detail), "M5 F=%02X REBOOT CAR",
+                     (unsigned int)flags);
+    }
+    else
+    {
+      (void)snprintf(detail, sizeof(detail), "M5 EMM REBOOT CAR");
+    }
+    SetMechStatus(detail);
+  }
+  else
+  {
+    FormatLastRxHex("F6", detail);
+    SetChassisStatus("M5 D5 OK -> REBOOT");
+    SetMechStatus(detail);
+  }
 }
 
 
@@ -1844,7 +2106,7 @@ static void RunMapRoute(const ChassisCalPreset_t *preset, MatchRun_t *run)
       if (ChassisRunAborted() || !MatchPause(MATCH_ARM_SETTLE_MS)) { return; }
       if (!Match_Visit(run, station, facing, &match_ops)) { return; }
       if (ChassisRunAborted()) { return; }
-      if (station != MATCH_RAW)
+      if ((station != MATCH_RAW) || (last_align_line_locked != 0U))
       {
         /* Preserve the latest line-corrected heading in the start frame.
          * Replacing this offset avoids adding the same bias every visit. */
@@ -1909,7 +2171,23 @@ static void RunChassisPreset(uint8_t preset_index)
   preset = &chassis_presets[preset_index];
 
   if (ChassisRunAborted()) { StopChassisImmediate(); return; }
-  if (preset->kind >= CHASSIS_PRESET_CAL_TRAY)
+  if (preset->kind == CHASSIS_PRESET_SCAN_BUS)
+  {
+    RunMotorBusScan();
+    return;
+  }
+  if (preset->kind == CHASSIS_PRESET_M4_EMM)
+  {
+    RunSwitchM4ToEmm();
+    return;
+  }
+  if (preset->kind == CHASSIS_PRESET_TEST_ARM)
+  {
+    RunArmPickPlaceTest();
+    return;
+  }
+  if (preset->kind >= CHASSIS_PRESET_CAL_TRAY &&
+      preset->kind <= CHASSIS_PRESET_CAL_STORE)
   {
     MeasureMatchHeight((MatchHeight_t)(preset->kind - CHASSIS_PRESET_CAL_TRAY));
     return;
@@ -1950,13 +2228,6 @@ static void RunChassisPreset(uint8_t preset_index)
     MatchRun_t run;
     const uint8_t use_arm = MatchOwnsArm(preset->kind);
     if (use_arm && !MatchReady()) { return; }
-    if (use_arm && match_cal.travel_mm[MATCH_ROUGH_PICK] > MECH_LIFT_MAX_MM - MECH_LIFT_MIN_MM &&
-        (!isfinite(taught_rough_mm) || match_cal.travel_mm[MATCH_ROUGH_PICK] > taught_rough_mm ||
-         fabsf(match_cal.travel_mm[MATCH_ROUGH_PICK] - taught_rough_mm) > 0.001f))
-    {
-      SetChassisStatus("CAL: ROUGH GET");
-      return;
-    }
     if (!Match_Begin(&run, &match_cal, use_arm, &match_ops)) { return; }
     if (ChassisRunAborted()) { StopChassisImmediate(); return; }
     if (Vision_SendCmd(VISION_CMD_IDLE) != HAL_OK)
@@ -1973,8 +2244,11 @@ static void RunChassisPreset(uint8_t preset_index)
     if (use_arm && !run.returned_home)
     {
       Servo1_RequestHold();
-      if (g_mech.homed) { (void)Mech_EmergencyStop(&g_mech); }
-      SetMechStatus("ARM STOP K1:HOME");
+      if (g_mech.homed)
+      {
+        (void)Mech_EmergencyStop(&g_mech);
+        SetMechStatus("ARM STOP K1:HOME");
+      }
     }
     return;
   }
@@ -2030,7 +2304,7 @@ static void RunChassisPreset(uint8_t preset_index)
   if (preset->kind == CHASSIS_PRESET_TURN)
   {
     /* Only heading has been measured externally to the wheel encoders. */
-    FormatChassisDone("3/17", g_chassis.last_yaw_rel_deg);
+    FormatChassisDone("3/20", g_chassis.last_yaw_rel_deg);
     return;
   }
   (void)snprintf(prefix, sizeof(prefix), "%u/%u OK",
@@ -2197,6 +2471,21 @@ static void DrawVisionData(void)
     (void)snprintf(line, sizeof(line), "VIS T:%u,%u",
                    (unsigned int)vis.turntable_x,
                    (unsigned int)vis.turntable_y);
+  }
+  else if (vis.last_rx_cmd == VISION_RX_MATERIAL_ALIGN)
+  {
+    if (!isfinite(vis.turntable_yaw_deg) || fabsf(vis.turntable_yaw_deg) > 90.0f)
+    {
+      vis.turntable_yaw_deg = 999.0f;
+    }
+    int32_t yaw_x10 = (int32_t)((vis.turntable_yaw_deg >= 0.0f) ?
+                                (vis.turntable_yaw_deg * 10.0f + 0.5f) :
+                                (vis.turntable_yaw_deg * 10.0f - 0.5f));
+    uint32_t mag = (uint32_t)((yaw_x10 < 0) ? -yaw_x10 : yaw_x10);
+    (void)snprintf(line, sizeof(line), "VIS A:%u,%u %c%lu.%lu",
+                   (unsigned int)vis.turntable_x, (unsigned int)vis.turntable_y,
+                   (yaw_x10 < 0) ? '-' : '+',
+                   (unsigned long)(mag / 10U), (unsigned long)(mag % 10U));
   }
   else if (vis.last_rx_cmd == VISION_RX_RING)
   {
@@ -2463,7 +2752,6 @@ void StartKeyTask(void *argument)
              * even if the motor task has finished by the time it arrives. */
             k1_long_handled = (teach_active || mech_busy || chassis_busy || stable_state[3]);
             if (teach_active) { teach_stop = 1U; }
-            if (match_cal_active) { match_cal_key = 1U; }
             if (jog_ready)
             {
               if (jog_waiting && !jog_held && !stable_state[1] && !KeyIsPressed(1U))

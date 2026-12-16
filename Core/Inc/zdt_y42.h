@@ -89,6 +89,10 @@ HAL_StatusTypeDef Y42_SendZeroPositionOn(UART_HandleTypeDef *uart,
                                          uint8_t address);
 HAL_StatusTypeDef Y42_SendSetZeroOriginOn(UART_HandleTypeDef *uart,
                                           uint8_t address, uint8_t store);
+/* Switch dual-firmware mode (0xD5 0x69): fw_type 0=X, 1=Emm, 2=EmmTurbo. */
+HAL_StatusTypeDef Y42_SendSetFirmwareTypeOn(UART_HandleTypeDef *uart,
+                                            uint8_t address, uint8_t store,
+                                            uint8_t fw_type);
 HAL_StatusTypeDef Y42_SendHomeOn(UART_HandleTypeDef *uart, uint8_t address,
                                  uint8_t home_mode, uint8_t sync);
 HAL_StatusTypeDef Y42_ReadStatusOn(UART_HandleTypeDef *uart, uint8_t address,

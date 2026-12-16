@@ -18,6 +18,9 @@
 #define CHASSIS_TURN_DEADBAND_M    0.0005f
 #define CHASSIS_TURN_CORRECTION_MPS 0.035f
 #define CHASSIS_TURN_DRIFT_LIMIT_M 0.015f
+#define CHASSIS_UART_RETRIES       5U
+#define CHASSIS_UART_RETRY_MS      3U
+#define CHASSIS_UART_FAULT_TICKS   3U
 
 static float Chassis_Clamp(float value, float low, float high)
 {
@@ -323,7 +326,25 @@ static ChassisStatus_t Chassis_EnableWheels(ChassisController_t *ctrl)
 
   for (motor = MOTOR_ID_1; motor <= MOTOR_ID_4; motor++)
   {
-    if (Motor_UART_Enable((MotorId_t)motor, 1U, 0U) != HAL_OK)
+    uint8_t attempt;
+    HAL_StatusTypeDef st = HAL_ERROR;
+    for (attempt = 0U; attempt < CHASSIS_UART_RETRIES; attempt++)
+    {
+      if (ctrl->abort_requested != 0U)
+      {
+        return CHASSIS_ERR_ABORTED;
+      }
+      st = Motor_UART_Enable((MotorId_t)motor, 1U, 0U);
+      if (st == HAL_OK)
+      {
+        break;
+      }
+      if ((attempt + 1U) < CHASSIS_UART_RETRIES)
+      {
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CHASSIS_UART_RETRY_MS));
+      }
+    }
+    if (st != HAL_OK)
     {
       ctrl->fault_motor = motor;
       return CHASSIS_ERR_UART;
@@ -341,12 +362,26 @@ static ChassisStatus_t Chassis_ReadWheelCounts(ChassisController_t *ctrl,
   for (i = 0U; i < CHASSIS_WHEEL_COUNT; i++)
   {
     uint8_t motor = (uint8_t)(MOTOR_ID_1 + i);
-    if (ctrl->abort_requested != 0U)
+    uint8_t attempt;
+    HAL_StatusTypeDef st = HAL_ERROR;
+    for (attempt = 0U; attempt < CHASSIS_UART_RETRIES; attempt++)
     {
-      return CHASSIS_ERR_ABORTED;
+      if (ctrl->abort_requested != 0U)
+      {
+        return CHASSIS_ERR_ABORTED;
+      }
+      st = Motor_UART_ReadEncoderCounts((MotorId_t)motor, &counts[i],
+                                        ctrl->params.uart_timeout_ms);
+      if (st == HAL_OK)
+      {
+        break;
+      }
+      if ((attempt + 1U) < CHASSIS_UART_RETRIES)
+      {
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CHASSIS_UART_RETRY_MS));
+      }
     }
-    if (Motor_UART_ReadEncoderCounts((MotorId_t)motor, &counts[i],
-                                     ctrl->params.uart_timeout_ms) != HAL_OK)
+    if (st != HAL_OK)
     {
       ctrl->fault_motor = motor;
       return CHASSIS_ERR_UART;
@@ -425,19 +460,49 @@ ChassisStatus_t Chassis_SendTwist(ChassisController_t *ctrl,
   for (i = 0U; i < CHASSIS_WHEEL_COUNT; i++)
   {
     uint8_t motor = (uint8_t)(MOTOR_ID_1 + i);
-    if (ctrl->abort_requested) { return CHASSIS_ERR_ABORTED; }
-    if (Motor_UART_SetSpeed((MotorId_t)motor, cmd.dir[i], cmd.speed_rpm[i],
-                            eff_accel, 1U) != HAL_OK)
+    uint8_t attempt;
+    HAL_StatusTypeDef st = HAL_ERROR;
+    for (attempt = 0U; attempt < CHASSIS_UART_RETRIES; attempt++)
+    {
+      if (ctrl->abort_requested) { return CHASSIS_ERR_ABORTED; }
+      st = Motor_UART_SetSpeed((MotorId_t)motor, cmd.dir[i], cmd.speed_rpm[i],
+                               eff_accel, 1U);
+      if (st == HAL_OK)
+      {
+        break;
+      }
+      if ((attempt + 1U) < CHASSIS_UART_RETRIES)
+      {
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CHASSIS_UART_RETRY_MS));
+      }
+    }
+    if (st != HAL_OK)
     {
       ctrl->fault_motor = motor;
       return CHASSIS_ERR_UART;
     }
   }
-  if (ctrl->abort_requested) { return CHASSIS_ERR_ABORTED; }
-  if (Motor_UART_StartSyncedBus(MOTOR_ID_1) != HAL_OK)
   {
-    ctrl->fault_motor = MOTOR_ID_1;
-    return CHASSIS_ERR_UART;
+    uint8_t attempt;
+    HAL_StatusTypeDef st = HAL_ERROR;
+    for (attempt = 0U; attempt < CHASSIS_UART_RETRIES; attempt++)
+    {
+      if (ctrl->abort_requested) { return CHASSIS_ERR_ABORTED; }
+      st = Motor_UART_StartSyncedBus(MOTOR_ID_1);
+      if (st == HAL_OK)
+      {
+        break;
+      }
+      if ((attempt + 1U) < CHASSIS_UART_RETRIES)
+      {
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(CHASSIS_UART_RETRY_MS));
+      }
+    }
+    if (st != HAL_OK)
+    {
+      ctrl->fault_motor = MOTOR_ID_1;
+      return CHASSIS_ERR_UART;
+    }
   }
   return CHASSIS_OK;
 }
@@ -468,6 +533,7 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *ctrl,
   float ux;
   float uy;
   uint32_t start_ms;
+  uint8_t uart_fault_ticks = 0U;
   ChassisStatus_t status;
 
   if ((ctrl == NULL) || !isfinite(dx_m) || !isfinite(dy_m) ||
@@ -533,6 +599,16 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *ctrl,
     }
 
     status = Chassis_ReadWheelCounts(ctrl, cur_counts, NULL);
+    if (status == CHASSIS_ERR_UART)
+    {
+      if (++uart_fault_ticks < CHASSIS_UART_FAULT_TICKS)
+      {
+        Chassis_WaitNextPeriod(tick_ms, ctrl->params.control_period_ms);
+        continue;
+      }
+      Chassis_StopImmediate(ctrl);
+      return status;
+    }
     if (status != CHASSIS_OK)
     {
       Chassis_StopImmediate(ctrl);
@@ -576,11 +652,22 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *ctrl,
         &ctrl->yaw_err_int_deg_s, 0U);
 
     status = Chassis_ApplyTwist(ctrl, &twist);
+    if (status == CHASSIS_ERR_UART)
+    {
+      if (++uart_fault_ticks < CHASSIS_UART_FAULT_TICKS)
+      {
+        Chassis_WaitNextPeriod(tick_ms, ctrl->params.control_period_ms);
+        continue;
+      }
+      Chassis_StopImmediate(ctrl);
+      return status;
+    }
     if (status != CHASSIS_OK)
     {
       Chassis_StopImmediate(ctrl);
       return status;
     }
+    uart_fault_ticks = 0U;
 
     Chassis_WaitNextPeriod(tick_ms, ctrl->params.control_period_ms);
     if (ctrl->abort_requested != 0U)
@@ -730,6 +817,7 @@ ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *ctrl,
   TurnCenter_t center = {0};
   float previous_wz = 0.0f;
   uint8_t settled_count = 0U;
+  uint8_t uart_fault_ticks = 0U;
   uint32_t settled_ms = 0U;
   uint32_t start_ms;
   uint32_t prev_ms;
@@ -778,6 +866,15 @@ ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *ctrl,
     dt_s = Chassis_Clamp((float)(tick_ms - prev_ms) * 0.001f, 0.001f, 0.100f);
     prev_ms = tick_ms;
     status = Chassis_UpdateTurnCenter(ctrl, &center, previous_wz);
+    if (status == CHASSIS_ERR_UART)
+    {
+      if (++uart_fault_ticks < CHASSIS_UART_FAULT_TICKS)
+      {
+        Chassis_WaitNextPeriod(tick_ms, ctrl->params.control_period_ms);
+        continue;
+      }
+      break;
+    }
     if (status != CHASSIS_OK)
     {
       break;
@@ -857,10 +954,20 @@ ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *ctrl,
     }
 
     status = Chassis_ApplyTwist(ctrl, &twist);
+    if (status == CHASSIS_ERR_UART)
+    {
+      if (++uart_fault_ticks < CHASSIS_UART_FAULT_TICKS)
+      {
+        Chassis_WaitNextPeriod(tick_ms, ctrl->params.control_period_ms);
+        continue;
+      }
+      break;
+    }
     if (status != CHASSIS_OK)
     {
       break;
     }
+    uart_fault_ticks = 0U;
     Chassis_WaitNextPeriod(tick_ms, ctrl->params.control_period_ms);
   }
   Chassis_StopImmediate(ctrl);

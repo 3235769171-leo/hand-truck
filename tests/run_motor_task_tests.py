@@ -226,10 +226,10 @@ static unsigned ulTaskNotifyTake(unsigned clear, uint32_t timeout)
     } else if (ring_align_step == 6U) {
       assert(last_align_twist.vx_mps > 0.0f && last_align_twist.vy_mps < 0.0f &&
              last_align_twist.wz_radps == 0.0f);
-      /* Blue centered must wait for red refined center, never lock done. */
+      /* Blue centered settles over 10 frames unless red refined center arrives first. */
       FeedRing(10640U, 360U, 0.1f);
     } else if (ring_align_step == 7U) {
-      assert(strcmp(chassis_status_line, "S2: WAIT RED...") == 0);
+      assert(strcmp(chassis_status_line, "S2: COARSE OK...") == 0);
       FeedRing(642U, 358U, 0.1f);
     } else {
       FeedRing(642U, 358U, 0.1f);
@@ -287,6 +287,32 @@ MechStatus_t Mech_RoughVertical(MechController_t *c, float target, float measure
 MechStatus_t Mech_JogLiftDown(MechController_t *c,const volatile uint8_t *stop,float *drop,MechDropReport_t report)
 {
   (void)c; (void)stop; (void)drop; (void)report; assert(0); return MECH_ERR_ABORTED;
+}
+HAL_StatusTypeDef Motor_UART_ProbeAddress(MotorId_t bus_motor, uint8_t address,
+                                          uint8_t *status_flags, uint32_t timeout)
+{
+  (void)bus_motor; (void)address; (void)status_flags; (void)timeout;
+  return HAL_TIMEOUT;
+}
+HAL_StatusTypeDef Motor_UART_SetFirmwareType(MotorId_t motor, uint8_t store,
+                                             uint8_t fw_type)
+{
+  (void)motor; (void)store; (void)fw_type;
+  return HAL_OK;
+}
+HAL_StatusTypeDef Motor_UART_SetSpeed(MotorId_t motor, uint8_t direction,
+                                      uint16_t speed_rpm, uint8_t acceleration,
+                                      uint8_t sync)
+{
+  (void)motor; (void)direction; (void)speed_rpm; (void)acceleration; (void)sync;
+  return HAL_OK;
+}
+uint8_t Motor_UART_GetLastRx(uint8_t *buffer, uint8_t capacity,
+                             HAL_StatusTypeDef *status)
+{
+  (void)buffer; (void)capacity;
+  if (status) *status = HAL_TIMEOUT;
+  return 0U;
 }
 MechStatus_t Mech_TeachLiftDrop(MechController_t *c, const volatile uint8_t *stop, float *drop)
 {
@@ -535,7 +561,7 @@ int main(void)
   assert(!mech_busy);
   RunChassisOnce();
   assert(linear_moves == 1U && heading_captures == 1U);
-  assert(strcmp(chassis_status_line, "2/17 OK Y:+0.1d") == 0);
+  assert(strcmp(chassis_status_line, "2/20 OK Y:+0.1d") == 0);
 
   /* Preset 3/9: Turn +90 deg */
   SelectNextChassisPreset();
@@ -543,7 +569,7 @@ int main(void)
   RequestRunOrStopChassis();
   RunChassisOnce();
   assert(yaw_turns == 1U && heading_captures == 2U);
-  assert(strcmp(chassis_status_line, "3/17 Y:+90.0d") == 0);
+  assert(strcmp(chassis_status_line, "3/20 Y:+90.0d") == 0);
 
   /* Preset 4/9: Closed-loop 1.00 m square (4 legs sharing single heading capture) */
   SelectNextChassisPreset();
@@ -556,7 +582,7 @@ int main(void)
   /* Preset 5/9: Material-center visual alignment (opens claw -90 first, signs, stale brake, settle) */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 4U);
-  assert(strcmp(chassis_status_line, "5/17 MAT ALIGN") == 0);
+  assert(strcmp(chassis_status_line, "5/20 MAT ALIGN") == 0);
   claw_open = 2;
   trace_len = 0U;
   mech_trace[0] = '\0';
@@ -575,7 +601,7 @@ int main(void)
   /* Preset 6/9: Ring_2 + black-line visual alignment (opens claw -90, sends 0x03+0x14, levels, aligns red, sends 0x01) */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 5U);
-  assert(strcmp(chassis_status_line, "6/17 RING ALIGN") == 0);
+  assert(strcmp(chassis_status_line, "6/20 RING ALIGN") == 0);
   claw_open = 2;
   trace_len = 0U;
   mech_trace[0] = '\0';
@@ -594,7 +620,7 @@ int main(void)
   /* Preset 7/9: Full autonomous flow */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 6U);
-  assert(strcmp(chassis_status_line, "7/17 FULL FLOW") == 0);
+  assert(strcmp(chassis_status_line, "7/20 FULL FLOW") == 0);
   /* Refuses cleanly if arm is not homed. */
   g_mech.homed = 0U;
   RequestRunOrStopChassis();
@@ -670,7 +696,7 @@ int main(void)
     map_x = 2250;
     map_y = map_zone == 1U ? 150 : 2250;
     KeyPress(2U, 10);
-    assert(strcmp(chassis_status_line, map_zone == 1U ? "8/17 MAP Z1 DOWN" : "9/17 MAP Z2 UP") == 0);
+    assert(strcmp(chassis_status_line, map_zone == 1U ? "8/20 MAP Z1 DOWN" : "9/20 MAP Z2 UP") == 0);
     KeyPress(4U, 10);
     RunChassisOnce();
     assert(map_stations == 7U && map_leg == 17U && heading_captures == captures + 1U);

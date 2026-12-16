@@ -27,7 +27,6 @@ uint8_t Match_ValidTravel(float mm)
 uint8_t Match_ValidHeight(MatchHeight_t which, float mm)
 {
   if ((unsigned int)which >= MATCH_HEIGHT_COUNT) { return 0U; }
-  if (which != MATCH_ROUGH_PICK) { return Match_ValidTravel(mm); }
   return (isfinite(mm) && mm > 0.0f && mm <= 4294967295.0f * MECH_DEFAULT_LIFT_MM_PER_REV / 65536.0f) ? 1U : 0U;
 }
 
@@ -69,9 +68,9 @@ uint8_t Match_Begin(MatchRun_t *run, const MatchCalibration_t *cal,
 
 /* Start at the requested pan with lift at TOP. A grab ends high and closed,
  * a placement ends high and open. Never pan while the lift is down. */
-static uint8_t VerticalAt(const MatchOps_t *ops, float pan, float mm, uint8_t grab, uint8_t rough_pick)
+static uint8_t VerticalAt(const MatchOps_t *ops, float pan, float mm, uint8_t grab, uint8_t allow_deep)
 {
-  if (!(rough_pick ? Match_ValidHeight(MATCH_ROUGH_PICK, mm) : Match_ValidTravel(mm))) { ops->status("ARM: BAD DROP"); return 0U; }
+  if (!(allow_deep ? Match_ValidHeight(MATCH_ROUGH_PICK, mm) : Match_ValidTravel(mm))) { ops->status("ARM: BAD DROP"); return 0U; }
   if (!ops->pose(pan, mm) || !ops->claw(grab)) { return 0U; }
   return ops->pose(pan, 0.0f);
 }
@@ -107,23 +106,18 @@ static uint8_t PlaceOne(MatchRun_t *run, MatchStation_t station, const MatchOps_
 {
   const float *mm = run->cal->travel_mm;
   const uint8_t rough = (station == MATCH_ROUGH) ? 1U : 0U;
-  uint8_t color = VISION_COLOR_EMPTY;
-  uint8_t seen = VISION_COLOR_EMPTY;
-  const uint8_t wanted = rough ? VISION_COLOR_EMPTY : run->transfer_color;
-  if (!rough && (wanted < VISION_COLOR_RED || wanted > VISION_COLOR_BLUE))
+  if (!rough && (run->transfer_color < VISION_COLOR_RED ||
+                 run->transfer_color > VISION_COLOR_BLUE))
   {
     ops->status("STORE: NO TRANSFER");
     return 0U;
   }
 
-  /* The tray is not indexed by this firmware. At ROUGH remember the actual
-   * item presented at +45 deg. At STORE require that color again. */
-  if (!ops->pose(MATCH_TRAY_PAN_DEG, 0.0f) || !ops->wait_color(wanted, &color) ||
-      color < VISION_COLOR_RED || color > VISION_COLOR_BLUE ||
-      (!rough && color != wanted)) { return 0U; }
-  if (!Vertical(ops, MATCH_TRAY_PAN_DEG, mm[MATCH_TRAY_PICK], 1U) ||
+  /* Direct pick from fixed +45 deg car tray, then place at 0 deg over ring_2. */
+  if (!ops->pose(MATCH_TRAY_PAN_DEG, 0.0f) ||
+      !VerticalAt(ops, MATCH_TRAY_PAN_DEG, mm[MATCH_TRAY_PICK], 1U, 1U) ||
       !ops->pose(0.0f, 0.0f) ||
-      !Vertical(ops, 0.0f, mm[rough ? MATCH_ROUGH_PLACE : MATCH_STORE_PLACE], 0U))
+      !VerticalAt(ops, 0.0f, mm[rough ? MATCH_ROUGH_PLACE : MATCH_STORE_PLACE], 0U, 1U))
   {
     return 0U;
   }
@@ -133,13 +127,15 @@ static uint8_t PlaceOne(MatchRun_t *run, MatchStation_t station, const MatchOps_
     return 1U;
   }
 
-  /* The chassis remains stopped over label 2. Recheck the placed item with
-   * a fresh DOWN request before lowering. Do not chase a now-covered ring. */
+  /* Dwell over ring_2 at ROUGH, then pick back up and return to +45 deg tray. */
   ops->status("ROUGH: PROCESS");
-  if (!ops->pause(MATCH_PROCESS_WAIT_MS) || !ops->wait_color(color, &seen) ||
-      seen != color || !VerticalAt(ops, 0.0f, mm[MATCH_ROUGH_PICK], 1U, 1U) ||
-      !ToTray(ops)) { return 0U; }
-  run->transfer_color = color;
+  if (!ops->pause(MATCH_PROCESS_WAIT_MS) ||
+      !VerticalAt(ops, 0.0f, mm[MATCH_ROUGH_PICK], 1U, 1U) ||
+      !ToTray(ops))
+  {
+    return 0U;
+  }
+  run->transfer_color = VISION_COLOR_RED;
   return 1U;
 }
 

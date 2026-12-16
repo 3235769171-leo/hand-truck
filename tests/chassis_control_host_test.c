@@ -24,6 +24,7 @@ static uint8_t sim_invert_m4_enc;
 static float sim_wheel_gain[CHASSIS_WHEEL_COUNT];
 static float sim_x_m, sim_y_m, sim_peak_m;
 static uint8_t sim_read_fault;
+static uint8_t sim_read_glitch_budget;
 static uint8_t sim_check_first_turn;
 static unsigned sim_check_spin;
 static int sim_ccw;
@@ -187,6 +188,11 @@ HAL_StatusTypeDef Motor_UART_ReadEncoderCounts(MotorId_t motor,
   assert(motor >= MOTOR_ID_1 && motor <= MOTOR_ID_4 && timeout > 0U);
   if (sim_read_ms) { (void)ulTaskNotifyTake(1, sim_read_ms); }
   if (sim_read_fault == motor && sim_now_ms >= 1400U) { return HAL_ERROR; }
+  if (sim_read_glitch_budget > 0U && motor == MOTOR_ID_4)
+  {
+    sim_read_glitch_budget--;
+    return HAL_TIMEOUT;
+  }
   *signed_counts = ((idx == 3U) && (sim_invert_m4_enc != 0U)) ?
                    -sim_enc_counts[idx] : sim_enc_counts[idx];
   return HAL_OK;
@@ -209,7 +215,7 @@ static void Sim_Reset(float initial_yaw_deg)
   sim_invert_m4_enc = 0U;
   for (unsigned i = 0; i < 4; i++) { sim_wheel_gain[i] = 1.0f; }
   sim_x_m = sim_y_m = sim_peak_m = 0.0f;
-  sim_read_fault = sim_check_first_turn = sim_stuck_encoder = 0U;
+  sim_read_fault = sim_read_glitch_budget = sim_check_first_turn = sim_stuck_encoder = 0U;
   sim_read_ms = 0U;
   sim_check_spin = 0U;
   sim_abort_target = NULL;
@@ -306,6 +312,14 @@ int main(void)
     assert(sim_peak_m < 0.005f && hypotf(sim_x_m, sim_y_m) < 0.003f);
     for (unsigned j = 0; j < 4; j++) { assert(!sim_active_rpm[j]); }
   }
+
+  /* Transient 2-packet M4 UART glitch recovers cleanly via retry. */
+  Chassis_Init(&ctrl);
+  Sim_Reset(0.0f);
+  sim_read_glitch_budget = 2U;
+  assert(Chassis_CaptureHeadingZero(&ctrl) == CHASSIS_OK);
+  assert(Chassis_MoveLinear(&ctrl, 0.30f, 0.0f, 0.0f, 10000U) == CHASSIS_OK);
+  assert(sim_read_glitch_budget == 0U);
 
   Chassis_Init(&ctrl);
   Sim_Reset(0.0f);

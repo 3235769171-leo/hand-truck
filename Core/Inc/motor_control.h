@@ -38,6 +38,16 @@ HAL_StatusTypeDef Motor_UART_Home(MotorId_t motor, uint8_t home_mode,
                                   uint8_t sync);
 HAL_StatusTypeDef Motor_UART_ReadStatus(MotorId_t motor, uint8_t *status_flags,
                                         uint32_t timeout);
+/* Probe an arbitrary UART address (1..255) on bus_motor's bus (U3 or U2). */
+HAL_StatusTypeDef Motor_UART_ProbeAddress(MotorId_t bus_motor,
+                                          uint8_t address,
+                                          uint8_t *status_flags,
+                                          uint32_t timeout);
+/* Switch dual-firmware Y42/X42S mode (0xD5 0x69): fw_type 0=X, 1=Emm, 2=Turbo. */
+HAL_StatusTypeDef Motor_UART_SetFirmwareType(MotorId_t motor, uint8_t store,
+                                             uint8_t fw_type);
+uint8_t Motor_UART_GetLastRx(uint8_t *buffer, uint8_t capacity,
+                             HAL_StatusTypeDef *status);
 HAL_StatusTypeDef Motor_UART_ReadHomeStatus(MotorId_t motor,
                                             uint8_t *home_flags,
                                             uint32_t timeout);

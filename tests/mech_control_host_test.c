@@ -30,6 +30,8 @@ static MoveRecord_t moves[128];
 static unsigned is_jog, fine_moves;
 static float displayed;
 static uint8_t teaching, freeze, fail_read, fail_stop;
+static uint8_t force_no_in_pos, status_fail_budget;
+static int64_t mock_enc[3];
 static volatile uint8_t press_stop;
 static unsigned encoder_reads, stopped_samples;
 static int64_t encoder, target_count, stop_at;
@@ -38,7 +40,13 @@ static unsigned lift_stops;
 HAL_StatusTypeDef Motor_UART_ReadEncoderCounts(MotorId_t motor, int64_t *counts,
                                                uint32_t timeout)
 {
-  assert(teaching && motor == MOTOR_ID_6 && timeout > 0U);
+  assert(motor >= MOTOR_ID_5 && motor <= MOTOR_ID_7 && timeout > 0U);
+  if (!teaching)
+  {
+    *counts = mock_enc[motor - MOTOR_ID_5];
+    return HAL_OK;
+  }
+  assert(motor == MOTOR_ID_6);
   encoder_reads++;
   if (fail_read && move_calls) return HAL_TIMEOUT;
   *counts = -encoder;  /* A negative encoder polarity is also admissible. */
@@ -60,7 +68,7 @@ void vTaskDelay(uint32_t ticks)
   {
     Mech_RequestAbort(active_ctrl);
   }
-  if ((status_polls >= 2U) &&
+  if (!force_no_in_pos && (status_polls >= 2U) &&
       ((fake_status_flags[1] & Y42_STATUS_STALL_PROTECT) == 0U))
   {
     fake_status_flags[0] = Y42_STATUS_ENABLED | Y42_STATUS_IN_POSITION;
@@ -95,7 +103,7 @@ HAL_StatusTypeDef Motor_UART_ReadHomeStatus(MotorId_t motor,
                                             uint8_t *home_flags,
                                             uint32_t timeout)
 {
-  assert(motor == MOTOR_ID_5 && timeout == 25U);
+  assert(motor == MOTOR_ID_5 && timeout == 50U);
   *home_flags = (status_polls >= 2U) ? 0x03U : 0x07U;
   return HAL_OK;
 }
@@ -130,7 +138,7 @@ HAL_StatusTypeDef Motor_UART_MovePulses(MotorId_t motor, uint8_t direction,
 {
   assert(motor >= MOTOR_ID_5 && motor <= MOTOR_ID_7);
   assert(speed_rpm > 0U && acceleration > 0U && mode == 1U && sync == 0U);
-  if (is_jog && speed_rpm==30U)
+  if (is_jog && speed_rpm == 150U)
   {
     assert(motor==MOTOR_ID_6 && direction==0);
     encoder=target_count=((int64_t)pulses*65536+1600)/3200;
@@ -157,7 +165,12 @@ HAL_StatusTypeDef Motor_UART_MovePulses(MotorId_t motor, uint8_t direction,
 HAL_StatusTypeDef Motor_UART_ReadStatus(MotorId_t motor, uint8_t *status_flags,
                                         uint32_t timeout)
 {
-  assert(motor >= MOTOR_ID_5 && motor <= MOTOR_ID_7 && timeout == 25U);
+  assert(motor >= MOTOR_ID_5 && motor <= MOTOR_ID_7 && timeout == 50U);
+  if (status_fail_budget > 0U)
+  {
+    status_fail_budget--;
+    return HAL_TIMEOUT;
+  }
   *status_flags = fake_status_flags[motor - MOTOR_ID_5];
   return HAL_OK;
 }
@@ -168,6 +181,9 @@ static void ResetMocks(void)
   set_origin_calls = home_calls = 0U;
   abort_on_poll = 0U;
   total_delay_ms = 0U;
+  force_no_in_pos = 0U;
+  status_fail_budget = 0U;
+  mock_enc[0] = mock_enc[1] = mock_enc[2] = 0;
   fake_status_flags[0] = Y42_STATUS_ENABLED;
   fake_status_flags[1] = Y42_STATUS_ENABLED;
   fake_status_flags[2] = Y42_STATUS_ENABLED;
@@ -212,13 +228,16 @@ static void TestJog(MechController_t *c)
   assert(c->current.lift_mm<0.0f && c->config.lift_min_mm==5.0f);
   printf("M6 supervised release/resume to %.3f mm passed\n",displayed);
   assert(Mech_RoughVertical(c,displayed+1.0f,displayed)==MECH_ERR_INVALID_ARG);
-  c->current.pan_deg=45.0f;
+  c->current.pan_deg=85.0f;
   assert(Mech_RoughVertical(c,0,displayed)==MECH_ERR_OUT_OF_RANGE);
-  c->current.pan_deg=0;
-  assert(Mech_RoughVertical(c,0,displayed)==MECH_OK && c->current.lift_mm==90.0f);
+  c->current.pan_deg=45.0f; c->last_pulses[0]=1200U; c->last_dir[0]=1U;
+  assert(Mech_RoughVertical(c,0,displayed)==MECH_OK && c->current.lift_mm==90.0f && c->last_pulses[0]==1200U);
+  assert(Mech_RoughVertical(c,180.4f,180.4f)==MECH_OK && fabsf(c->current.lift_mm-(90.0f-180.4f))<0.01f);
+  assert(Mech_RoughVertical(c,0,180.4f)==MECH_OK && c->current.lift_mm==90.0f && c->last_pulses[0]==1200U);
+  c->current.pan_deg=0; c->last_pulses[0]=0U;
   assert(c->config.speed_rpm[1]==MECH_DEFAULT_LIFT_SPEED_RPM);
-  assert(Mech_RoughVertical(c,displayed,displayed)==MECH_OK && c->current.lift_mm<0.0f);
-  assert(Mech_RoughVertical(c,0,displayed)==MECH_OK && c->current.lift_mm==90.0f);
+  assert(Mech_RoughVertical(c,180.4f,180.4f)==MECH_OK && fabsf(c->current.lift_mm-(90.0f-180.4f))<0.01f);
+  assert(Mech_RoughVertical(c,0,180.4f)==MECH_OK && c->current.lift_mm==90.0f);
   InitTeach(c,0);press_stop=1;
   assert(Mech_JogLiftDown(c,&press_stop,&delta,Readout)==MECH_ERR_DROP_CANCELLED && !move_calls);
   InitTeach(c,0);abort_on_poll=6;
@@ -388,6 +407,34 @@ int main(void)
   assert(Mech_MoveToSafe(&ctrl, &tgt, 1000U) == MECH_ERR_ABORTED);
   assert(move_calls == 0U && stop_calls == 3U && ctrl.homed == 0U);
   TestTeach(&ctrl);
-  puts("Mech control: top-zero M6, -90 tray 3-step interlock, 0x93/0x9A pan homing and estop passed");
+
+  /* 8. Transient UART status glitches recover without aborting. */
+  ResetMocks();
+  assert(Mech_ZeroHereAndEnable(&ctrl) == MECH_OK);
+  status_fail_budget = 3U;
+  tgt = (MechPose_t){45.0f, 90.0f, 0.0f};
+  assert(Mech_MoveToSafe(&ctrl, &tgt, 3000U) == MECH_OK);
+
+  /* 9. Encoder settled-arrival fallback recovers when IN_POSITION never sets
+   *    at top mechanical stop / slight pan friction, while real stalls timeout. */
+  ResetMocks();
+  force_no_in_pos = 1U;
+  mock_enc[0] = -24400; /* +45 deg = 24576 counts, within 2 deg tolerance */
+  tgt = (MechPose_t){45.0f, 90.0f, 0.0f};
+  ctrl.current = (MechPose_t){0.0f, 90.0f, 0.0f};
+  ctrl.last_pulses[0] = 0U; ctrl.last_dir[0] = 1U;
+  assert(Mech_MoveToSafe(&ctrl, &tgt, 3000U) == MECH_OK);
+  assert(total_delay_ms >= 800U && total_delay_ms < 1500U);
+
+  ResetMocks();
+  force_no_in_pos = 1U;
+  mock_enc[0] = -10000; /* Stuck far from 24576 -> must NOT falsely settle */
+  tgt = (MechPose_t){45.0f, 90.0f, 0.0f};
+  ctrl.current = (MechPose_t){0.0f, 90.0f, 0.0f};
+  ctrl.last_pulses[0] = 0U; ctrl.last_dir[0] = 1U;
+  assert(Mech_MoveToSafe(&ctrl, &tgt, 1500U) == MECH_ERR_TIMEOUT);
+  assert(!ctrl.homed && ctrl.fault_motor == (uint8_t)MOTOR_ID_5);
+
+  puts("Mech control: top-zero M6, -90 tray 3-step interlock, 0x93/0x9A pan homing, UART retry, settled arrival and estop passed");
   return 0;
 }

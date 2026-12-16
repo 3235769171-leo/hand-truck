@@ -427,6 +427,39 @@ HAL_StatusTypeDef Motor_UART_ReadStatus(MotorId_t motor, uint8_t *status_flags,
          Y42_ReadStatusOn(uart, address, status_flags, timeout) : status;
 }
 
+HAL_StatusTypeDef Motor_UART_ProbeAddress(MotorId_t bus_motor,
+                                          uint8_t address,
+                                          uint8_t *status_flags,
+                                          uint32_t timeout)
+{
+  UART_HandleTypeDef *uart;
+  uint8_t unused_address;
+  HAL_StatusTypeDef status;
+  if ((address == 0U) || (status_flags == NULL))
+  {
+    return HAL_ERROR;
+  }
+  status = Motor_GetUartTarget(bus_motor, &uart, &unused_address);
+  return (status == HAL_OK) ?
+         Y42_ReadStatusOn(uart, address, status_flags, timeout) : status;
+}
+
+HAL_StatusTypeDef Motor_UART_SetFirmwareType(MotorId_t motor, uint8_t store,
+                                             uint8_t fw_type)
+{
+  UART_HandleTypeDef *uart;
+  uint8_t address;
+  HAL_StatusTypeDef status = Motor_GetUartTarget(motor, &uart, &address);
+  return (status == HAL_OK) ?
+         Y42_SendSetFirmwareTypeOn(uart, address, store, fw_type) : status;
+}
+
+uint8_t Motor_UART_GetLastRx(uint8_t *buffer, uint8_t capacity,
+                             HAL_StatusTypeDef *status)
+{
+  return Y42_GetLastRx(buffer, capacity, status);
+}
+
 HAL_StatusTypeDef Motor_UART_ReadHomeStatus(MotorId_t motor,
                                             uint8_t *home_flags,
                                             uint32_t timeout)

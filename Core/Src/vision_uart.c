@@ -26,7 +26,7 @@ static uint8_t Vision_FrameLengthForCmd(uint8_t cmd)
   {
     return 7U;
   }
-  if (cmd == VISION_RX_RING)
+  if ((cmd == VISION_RX_RING) || (cmd == VISION_RX_MATERIAL_ALIGN))
   {
     return 11U;
   }
@@ -148,6 +148,19 @@ uint8_t Vision_FeedByte(VisionParser_t *parser, uint8_t byte, uint32_t now_ms)
         (uint16_t)(parser->buf[2] | ((uint16_t)parser->buf[3] << 8));
     parser->data.turntable_y =
         (uint16_t)(parser->buf[4] | ((uint16_t)parser->buf[5] << 8));
+    parser->data.turntable_yaw_deg = 999.0f;
+    parser->data.turntable_updated = 1U;
+    parser->data.turntable_updated_ms = now_ms;
+  }
+  else if (cmd == VISION_RX_MATERIAL_ALIGN)
+  {
+    float yaw = 0.0f;
+    parser->data.turntable_x =
+        (uint16_t)(parser->buf[2] | ((uint16_t)parser->buf[3] << 8));
+    parser->data.turntable_y =
+        (uint16_t)(parser->buf[4] | ((uint16_t)parser->buf[5] << 8));
+    (void)memcpy(&yaw, &parser->buf[6], sizeof(yaw));
+    parser->data.turntable_yaw_deg = yaw;
     parser->data.turntable_updated = 1U;
     parser->data.turntable_updated_ms = now_ms;
   }
@@ -231,7 +244,8 @@ void Vision_ClearUpdatedFlags(uint8_t cmd_mask)
   {
     vision_parser.data.ring_updated = 0U;
   }
-  if ((cmd_mask & (1U << VISION_RX_TURNTABLE)) != 0U)
+  if ((cmd_mask & ((1U << VISION_RX_TURNTABLE) |
+                   (1U << VISION_RX_MATERIAL_ALIGN))) != 0U)
   {
     vision_parser.data.turntable_updated = 0U;
   }

@@ -19,6 +19,7 @@
 #define VISION_RX_MATERIAL_COLOR   0x02U /* 6 bytes:  CC 02 L R D DD */
 #define VISION_RX_RING             0x03U /* 11 bytes: CC 03 X(2) Y(2) ANG(4) DD */
 #define VISION_RX_TURNTABLE        0x05U /* 7 bytes:  CC 05 X(2) Y(2) DD */
+#define VISION_RX_MATERIAL_ALIGN   0x07U /* 11 bytes: CC 07 X(2) Y(2) ANG(4) DD */
 
 /* Material color IDs (0x02 frame). */
 #define VISION_COLOR_EMPTY         0U
@@ -42,6 +43,7 @@ typedef struct
 
   uint16_t turntable_x;
   uint16_t turntable_y;
+  float turntable_yaw_deg;
   uint8_t turntable_updated;
   uint32_t turntable_updated_ms;
 

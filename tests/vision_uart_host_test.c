@@ -49,6 +49,17 @@ int main(void)
   const uint8_t tt_frame[] = {0xCCU, 0x05U, 0x40U, 0x01U, 0xF0U, 0x00U, 0xDDU};
   FeedFrame(&p, tt_frame, sizeof(tt_frame), 200U, VISION_RX_TURNTABLE);
   assert(p.data.turntable_x == 320U && p.data.turntable_y == 240U);
+  assert(fabsf(p.data.turntable_yaw_deg - 999.0f) < 1e-4f);
+
+  /* 2b. Extended 11-byte material-align frame with border line angle:
+   *     (642, 358), +2.50 deg -> CC 07 82 02 66 01 00 00 20 40 DD. */
+  const uint8_t mat_align_frame[] = {
+    0xCCU, 0x07U, 0x82U, 0x02U, 0x66U, 0x01U, 0x00U, 0x00U, 0x20U, 0x40U, 0xDDU
+  };
+  FeedFrame(&p, mat_align_frame, sizeof(mat_align_frame), 250U, VISION_RX_MATERIAL_ALIGN);
+  assert(p.data.turntable_x == 642U && p.data.turntable_y == 358U);
+  assert(fabsf(p.data.turntable_yaw_deg - 2.50f) < 1e-5f);
+  assert(p.data.turntable_updated == 1U && p.data.turntable_updated_ms == 250U);
 
   /* 3. PDF Section 4.3 example: (633, 321), -1.25 deg -> CC 03 79 02 41 01 00 00 A0 BF DD. */
   const uint8_t ring_frame[] = {
@@ -120,6 +131,10 @@ int main(void)
   for (size_t i=0; i<sizeof(mixed); ++i) { assert(Vision_OnRxByte(mixed[i])); }
   Vision_GetData(&snap);
   assert(snap.ring_updated && snap.ring_yaw_deg > 0.5f && snap.ring_yaw_deg < 0.51f);
+  const uint8_t mixed_mat[] = {0xcc,7,128,2,104,1,0xaa,0x55,0,0x3f,0xdd};
+  for (size_t i=0; i<sizeof(mixed_mat); ++i) { assert(Vision_OnRxByte(mixed_mat[i])); }
+  Vision_GetData(&snap);
+  assert(snap.turntable_updated && snap.turntable_yaw_deg > 0.5f && snap.turntable_yaw_deg < 0.51f);
   assert(!Vision_OnRxByte(0xaa) && !Vision_OnRxByte(0x55));
   puts("Vision UART: fresh material requests, RX resync, 0xAA TX and 18B task code passed");
   return 0;

@@ -15,9 +15,58 @@ static UART_HandleTypeDef *vision_huart;
 static SemaphoreHandle_t vision_tx_mutex;
 static StaticSemaphore_t vision_tx_mutex_storage;
 static VisionParser_t vision_parser;
+static VisionRoutePoint_t route_points[VISION_ROUTE_MAX];
+static VisionRouteState_t route_state;
+static uint32_t route_nonce;
+static uint8_t route_zone, route_count, route_expected;
+
+/* CRC-16/CCITT-FALSE over the function byte and payload, excluding delimiters. */
+static uint16_t RouteCrc(const uint8_t *p, unsigned int len)
+{
+  uint16_t crc = 0xffffU;
+  while (len-- != 0U)
+  {
+    unsigned int bit;
+    crc ^= (uint16_t)*p++ << 8;
+    for (bit = 0U; bit < 8U; ++bit)
+    {
+      crc = (uint16_t)(((uint32_t)crc << 1) ^ ((crc & 0x8000U) ? 0x1021U : 0U));
+    }
+  }
+  return crc;
+}
+
+static uint16_t RouteU16(const uint8_t *p)
+{
+  return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+/* Called only by the USART1 receive task while holding its critical section. */
+static void ReceiveRoutePoint(const uint8_t *f)
+{
+  uint32_t id;
+  VisionRoutePoint_t *point;
+  if (route_state != ROUTE_WAIT) { return; }
+  id = RouteU16(f+3) | ((uint32_t)RouteU16(f+5) << 16);
+  if (id != route_nonce) { return; }
+  if (RouteCrc(f+1,13U) != RouteU16(f+14) || f[2] != route_zone ||
+      f[7] == 0U || f[7] > VISION_ROUTE_MAX || f[8] != route_count ||
+      (route_count != 0U && f[7] != route_expected))
+  {
+    route_state = ROUTE_INVALID;
+    return;
+  }
+  route_expected = f[7];
+  point = &route_points[route_count++];
+  point->dock = f[9];
+  point->x_mm = RouteU16(f+10);
+  point->y_mm = RouteU16(f+12);
+  if (route_count == route_expected) { route_state = ROUTE_READY; }
+}
 
 static uint8_t Vision_FrameLengthForCmd(uint8_t cmd)
 {
+  if (cmd == VISION_ROUTE_CMD) { return 17U; }
   if (cmd == VISION_RX_MATERIAL_COLOR)
   {
     return 6U;
@@ -134,6 +183,11 @@ uint8_t Vision_FeedByte(VisionParser_t *parser, uint8_t byte, uint32_t now_ms)
   }
 
   cmd = parser->buf[1];
+  if (cmd == VISION_ROUTE_CMD)
+  {
+    Vision_ParserReset(parser);
+    return cmd;
+  }
   if (cmd == VISION_RX_MATERIAL_COLOR)
   {
     parser->data.mat_left = parser->buf[2];
@@ -198,6 +252,7 @@ void Vision_Init(UART_HandleTypeDef *huart)
     vision_tx_mutex = xSemaphoreCreateMutexStatic(&vision_tx_mutex_storage);
   }
   (void)memset(&vision_parser, 0, sizeof(vision_parser));
+  route_state = ROUTE_OFF;
 }
 
 uint8_t Vision_OnRxByte(uint8_t byte)
@@ -206,6 +261,7 @@ uint8_t Vision_OnRxByte(uint8_t byte)
   uint8_t consumed;
   taskENTER_CRITICAL();
   consumed = Vision_FeedByte(&vision_parser, byte, now);
+  if (consumed == VISION_ROUTE_CMD) { ReceiveRoutePoint(vision_parser.buf); }
   consumed = ((consumed != 0U) || (vision_parser.idx != 0U)) ? 1U : 0U;
   taskEXIT_CRITICAL();
   return consumed;
@@ -214,6 +270,7 @@ uint8_t Vision_OnRxByte(uint8_t byte)
 void Vision_OnRxError(void)
 {
   taskENTER_CRITICAL();
+  if (route_state == ROUTE_WAIT) { route_state = ROUTE_INVALID; }
   Vision_ParserReset(&vision_parser);
   vision_parser.data.mat_updated = 0U;
   vision_parser.data.ring_updated = 0U;
@@ -274,6 +331,52 @@ static HAL_StatusTypeDef Vision_TransmitLocked(const uint8_t *frame,
   {
     (void)xSemaphoreGive(vision_tx_mutex);
   }
+  return status;
+}
+
+void Vision_CancelRoute(void)
+{
+  taskENTER_CRITICAL();
+  route_state = ROUTE_OFF;
+  taskEXIT_CRITICAL();
+}
+
+VisionRouteState_t Vision_RouteState(void)
+{
+  VisionRouteState_t state;
+  taskENTER_CRITICAL();
+  state = route_state;
+  taskEXIT_CRITICAL();
+  return state;
+}
+
+const VisionRoutePoint_t *Vision_GetRoute(uint8_t *count)
+{
+  if (count == NULL || Vision_RouteState() != ROUTE_READY) { return NULL; }
+  *count = route_count;
+  return route_points;
+}
+
+HAL_StatusTypeDef Vision_RequestRoute(uint8_t zone)
+{
+  uint8_t frame[10] = {VISION_TX_HEADER, VISION_ROUTE_CMD, zone, 0,0,0,0,0,0, VISION_TX_TAIL};
+  uint16_t crc;
+  HAL_StatusTypeDef status;
+  if (zone != 1U && zone != 2U) { return HAL_ERROR; }
+  taskENTER_CRITICAL();
+  Vision_ParserReset(&vision_parser);
+  if (route_nonce == 0U) { route_nonce = HAL_GetTick(); }
+  ++route_nonce;
+  route_zone = zone;
+  route_count = 0U;
+  route_state = ROUTE_WAIT;
+  taskEXIT_CRITICAL();
+  (void)memcpy(frame+3, &route_nonce, 4U); /* STM32 is little-endian. */
+  crc = RouteCrc(frame+1,6U);
+  frame[7] = (uint8_t)crc;
+  frame[8] = (uint8_t)(crc >> 8);
+  status = Vision_TransmitLocked(frame, sizeof(frame));
+  if (status != HAL_OK) { Vision_CancelRoute(); }
   return status;
 }
 

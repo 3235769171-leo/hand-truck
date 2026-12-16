@@ -31,7 +31,21 @@
 #define VISION_COLOR_LIGHT_BLUE    6U
 
 #define VISION_TASK_CODE_LEN       15U
-#define VISION_FRAME_MAX_LEN       16U
+#define VISION_FRAME_MAX_LEN       18U
+#define VISION_ROUTE_CMD           0x31U
+#define VISION_ROUTE_MAX           96U
+
+typedef struct {
+  uint16_t x_mm, y_mm; /* ROS field coordinates, origin at bottom left. */
+  uint16_t dock;        /* 0 for a via point, 1..8 for ordered leg ends. */
+} VisionRoutePoint_t;
+
+typedef enum { ROUTE_OFF, ROUTE_WAIT, ROUTE_READY, ROUTE_INVALID } VisionRouteState_t;
+HAL_StatusTypeDef Vision_RequestRoute(uint8_t zone);
+VisionRouteState_t Vision_RouteState(void);
+/* A complete route is immutable until cancelled or superseded by a new request. */
+const VisionRoutePoint_t *Vision_GetRoute(uint8_t *count);
+void Vision_CancelRoute(void);
 
 typedef struct
 {

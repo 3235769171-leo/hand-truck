@@ -17,7 +17,8 @@
 #define CHASSIS_TURN_CENTER_KP     10.0f
 #define CHASSIS_TURN_DEADBAND_M    0.0005f
 #define CHASSIS_TURN_CORRECTION_MPS 0.035f
-#define CHASSIS_TURN_DRIFT_LIMIT_M 0.015f
+#define CHASSIS_TURN_DRIFT_LIMIT_M 0.040f
+#define CHASSIS_TURN_START_GAP_M   0.025f
 #define CHASSIS_UART_RETRIES       5U
 #define CHASSIS_UART_RETRY_MS      3U
 #define CHASSIS_UART_FAULT_TICKS   3U
@@ -752,6 +753,7 @@ static ChassisStatus_t Chassis_UpdateTurnCenter(ChassisController_t *ctrl,
       if (++center->stalled[i] >= 3U)
       {
         ctrl->fault_motor = (uint8_t)(MOTOR_ID_1 + i);
+        ctrl->turn_drift_mm = 0U;
         return CHASSIS_ERR_TURN_DRIFT;
       }
     }
@@ -769,7 +771,13 @@ static ChassisStatus_t Chassis_UpdateTurnCenter(ChassisController_t *ctrl,
     if (shortest < CHASSIS_TURN_DEADBAND_M)
     {
       /* Keep the original counts until all four have moved past start-up jitter. */
-      return (longest > 0.012f) ? CHASSIS_ERR_TURN_DRIFT : CHASSIS_OK;
+      if (longest > CHASSIS_TURN_START_GAP_M)
+      {
+        ctrl->fault_motor = 0U;
+        ctrl->turn_drift_mm = (uint16_t)(longest * 1000.0f + 0.5f);
+        return CHASSIS_ERR_TURN_DRIFT;
+      }
+      return CHASSIS_OK;
     }
     if (!ChassisKinematics_Inverse(&ctrl->kinematics, &spin, &expected))
     {
@@ -894,6 +902,8 @@ ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *ctrl,
     offset = hypotf(center.x_m, center.y_m);
     if (offset > CHASSIS_TURN_DRIFT_LIMIT_M)
     {
+      ctrl->fault_motor = 0U;
+      ctrl->turn_drift_mm = (uint16_t)(offset * 1000.0f + 0.5f);
       status = CHASSIS_ERR_TURN_DRIFT;
       break;
     }

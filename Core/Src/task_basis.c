@@ -23,7 +23,7 @@
 
 #define KEY_GUIDE_LINE       "K1:ARM K2/3:IMU K4:!"
 #define MECH_INIT_PROMPT     "ARM: HOLD TOP -> K1"
-#define CHASSIS_INIT_PROMPT  "1/20 CL FWD 1.50m"
+#define CHASSIS_INIT_PROMPT  "1/26 CL FWD 1.50m"
 
 #define MECH_STEP_TIMEOUT_MS 8000U
 #define MECH_HOME_TIMEOUT_MS 5000U
@@ -161,28 +161,35 @@ typedef struct
 static const MechPose_t pose_home_safe  = {  0.0f, MECH_LIFT_MAX_MM,   8.0f};
 static MechPose_t pose_front_pick = {  0.0f, MECH_LIFT_MAX_MM - PICK_TRAVEL_MM, 0.0f};
 
+#define ROS_FIRST_PRESET 20U /* zero-based index of ROS MAP Z1 */
 static const ChassisCalPreset_t chassis_presets[] =
 {
-  {"1/20 CL FWD 1.50m", "RUN 1/20 FWD (K3:ST)", CHASSIS_PRESET_LINEAR,     1.50f, 0.00f,  0.0f},
-  {"2/20 CL LFT 1.50m", "RUN 2/20 LFT (K3:ST)", CHASSIS_PRESET_LINEAR,     0.00f, 1.50f,  0.0f},
-  {"3/20 4W TURN +90d", "RUN 3/20 4W (K3:ST)",  CHASSIS_PRESET_TURN,       0.00f, 0.00f, 90.0f},
-  {"4/20 CL SQR 1.00m", "SQR 1/4 FWD 1.0m",    CHASSIS_PRESET_SQUARE,     1.00f, 0.00f,  0.0f},
-  {"5/20 MAT ALIGN",    "MAT: WAIT VIS...",    CHASSIS_PRESET_MAT_ALIGN,  0.00f, 0.00f,  0.0f},
-  {"6/20 RING ALIGN",   "S1: WAIT VIS...",     CHASSIS_PRESET_RING_ALIGN, 0.00f, 0.00f,  0.0f},
-  {"7/20 FULL FLOW",    "FULL: START...",      CHASSIS_PRESET_FULL_FLOW,  0.00f, 0.00f,  0.0f},
-  {"8/20 MAP Z1 DOWN",  "Z1",                  CHASSIS_PRESET_MAP_ZONE1,  0.00f, 0.00f,  0.0f},
-  {"9/20 MAP Z2 UP",    "Z2",                  CHASSIS_PRESET_MAP_ZONE2,  0.00f, 0.00f,  0.0f},
-  {"10/20 VIS Z1 DOWN", "V1", CHASSIS_PRESET_VIS_ZONE1,       0.0f, 0.0f, 0.0f},
-  {"11/20 VIS Z2 UP",   "V2", CHASSIS_PRESET_VIS_ZONE2,       0.0f, 0.0f, 0.0f},
-  {"12/20 RUN Z1 DOWN", "A1", CHASSIS_PRESET_MATCH_ZONE1,     0.0f, 0.0f, 0.0f},
-  {"13/20 RUN Z2 UP",   "A2", CHASSIS_PRESET_MATCH_ZONE2,     0.0f, 0.0f, 0.0f},
-  {"14/20 CAL TRAY GET", "CT", CHASSIS_PRESET_CAL_TRAY,       0.0f, 0.0f, 0.0f},
-  {"15/20 CAL ROUGH PUT","CP", CHASSIS_PRESET_CAL_ROUGH_PUT,  0.0f, 0.0f, 0.0f},
-  {"16/20 CAL ROUGH GET","CG", CHASSIS_PRESET_CAL_ROUGH_GET,  0.0f, 0.0f, 0.0f},
-  {"17/20 CAL STORE PUT","CS", CHASSIS_PRESET_CAL_STORE,      0.0f, 0.0f, 0.0f},
-  {"18/20 TEST PICK/PUT","TP", CHASSIS_PRESET_TEST_ARM,       0.0f, 0.0f, 0.0f},
-  {"19/20 SCAN MOTOR ID","SC", CHASSIS_PRESET_SCAN_BUS,       0.0f, 0.0f, 0.0f},
-  {"20/20 M5 -> EMM FW", "EM", CHASSIS_PRESET_M4_EMM,         0.0f, 0.0f, 0.0f}
+  {"1/26 CL FWD 1.50m", "RUN 1/26 FWD (K3:ST)", CHASSIS_PRESET_LINEAR,     1.50f, 0.00f,  0.0f},
+  {"2/26 CL LFT 1.50m", "RUN 2/26 LFT (K3:ST)", CHASSIS_PRESET_LINEAR,     0.00f, 1.50f,  0.0f},
+  {"3/26 4W TURN +90d", "RUN 3/26 4W (K3:ST)",  CHASSIS_PRESET_TURN,       0.00f, 0.00f, 90.0f},
+  {"4/26 CL SQR 1.00m", "SQR 1/4 FWD 1.0m",    CHASSIS_PRESET_SQUARE,     1.00f, 0.00f,  0.0f},
+  {"5/26 MAT ALIGN",    "MAT: WAIT VIS...",    CHASSIS_PRESET_MAT_ALIGN,  0.00f, 0.00f,  0.0f},
+  {"6/26 RING ALIGN",   "S1: WAIT VIS...",     CHASSIS_PRESET_RING_ALIGN, 0.00f, 0.00f,  0.0f},
+  {"7/26 FULL FLOW",    "FULL: START...",      CHASSIS_PRESET_FULL_FLOW,  0.00f, 0.00f,  0.0f},
+  {"8/26 MAP Z1 DOWN",  "Z1",                  CHASSIS_PRESET_MAP_ZONE1,  0.00f, 0.00f,  0.0f},
+  {"9/26 MAP Z2 UP",    "Z2",                  CHASSIS_PRESET_MAP_ZONE2,  0.00f, 0.00f,  0.0f},
+  {"10/26 VIS Z1 DOWN", "V1", CHASSIS_PRESET_VIS_ZONE1,       0.0f, 0.0f, 0.0f},
+  {"11/26 VIS Z2 UP",   "V2", CHASSIS_PRESET_VIS_ZONE2,       0.0f, 0.0f, 0.0f},
+  {"12/26 RUN Z1 DOWN", "A1", CHASSIS_PRESET_MATCH_ZONE1,     0.0f, 0.0f, 0.0f},
+  {"13/26 RUN Z2 UP",   "A2", CHASSIS_PRESET_MATCH_ZONE2,     0.0f, 0.0f, 0.0f},
+  {"14/26 CAL TRAY GET", "CT", CHASSIS_PRESET_CAL_TRAY,       0.0f, 0.0f, 0.0f},
+  {"15/26 CAL ROUGH PUT","CP", CHASSIS_PRESET_CAL_ROUGH_PUT,  0.0f, 0.0f, 0.0f},
+  {"16/26 CAL ROUGH GET","CG", CHASSIS_PRESET_CAL_ROUGH_GET,  0.0f, 0.0f, 0.0f},
+  {"17/26 CAL STORE PUT","CS", CHASSIS_PRESET_CAL_STORE,      0.0f, 0.0f, 0.0f},
+  {"18/26 TEST PICK/PUT","TP", CHASSIS_PRESET_TEST_ARM,       0.0f, 0.0f, 0.0f},
+  {"19/26 SCAN MOTOR ID","SC", CHASSIS_PRESET_SCAN_BUS,       0.0f, 0.0f, 0.0f},
+  {"20/26 M5 -> EMM FW", "EM", CHASSIS_PRESET_M4_EMM,         0.0f, 0.0f, 0.0f},
+  {"21/26 ROS MAP Z1", "RM1", CHASSIS_PRESET_MAP_ZONE1,       0.0f, 0.0f, 0.0f},
+  {"22/26 ROS MAP Z2", "RM2", CHASSIS_PRESET_MAP_ZONE2,       0.0f, 0.0f, 0.0f},
+  {"23/26 ROS VIS Z1", "RV1", CHASSIS_PRESET_VIS_ZONE1,       0.0f, 0.0f, 0.0f},
+  {"24/26 ROS VIS Z2", "RV2", CHASSIS_PRESET_VIS_ZONE2,       0.0f, 0.0f, 0.0f},
+  {"25/26 ROS RUN Z1", "RA1", CHASSIS_PRESET_MATCH_ZONE1,     0.0f, 0.0f, 0.0f},
+  {"26/26 ROS RUN Z2", "RA2", CHASSIS_PRESET_MATCH_ZONE2,     0.0f, 0.0f, 0.0f}
 };
 
 #define CHASSIS_PRESET_COUNT \
@@ -696,7 +703,17 @@ static void ReportChassisError(ChassisStatus_t status)
       SetChassisStatus("CAR: STOPPED");
       break;
     case CHASSIS_ERR_TURN_DRIFT:
-      SetChassisStatus("CAR: TURN DRIFT!");
+      if (g_chassis.fault_motor != 0U)
+      {
+        (void)snprintf(diag, sizeof(diag), "CAR M%u STALL!",
+                       (unsigned int)g_chassis.fault_motor);
+      }
+      else
+      {
+        (void)snprintf(diag, sizeof(diag), "CAR DRIFT %umm!",
+                       (unsigned int)g_chassis.turn_drift_mm);
+      }
+      SetChassisStatus(diag);
       break;
     case CHASSIS_ERR_IMU_WAIT:
       SetChassisStatus("CAR: IMU WAIT!");
@@ -981,8 +998,11 @@ static uint8_t RunVisualAlignment(uint8_t ring, float hold_yaw, uint8_t open_cla
     }
     have_sample = 1U;
     last_sample = sample;
-    line_yaw = ring ? vis.ring_yaw_deg : vis.turntable_yaw_deg;
-    line_valid = (isfinite(line_yaw) &&
+    /* At RAW turntable, the field border line is occluded by the disc and thin;
+     * rely on WT61 IMU lock + end-trim (MAT: IMU LEVEL). At ROUGH/STORE (ring=1),
+     * use the unobstructed black line to level the chassis and update yaw_offset. */
+    line_yaw = ring ? vis.ring_yaw_deg : 999.0f;
+    line_valid = (ring && isfinite(line_yaw) &&
                   fabsf(line_yaw) <= RING_ALIGN_LINE_VALID_MAX_DEG) ? 1U : 0U;
     coarse = (ring && vis.ring_x >= RING_ALIGN_BLUE_X_OFFSET) ? 1U : 0U;
     px = ring ? (float)vis.ring_x - (coarse ? (float)RING_ALIGN_BLUE_X_OFFSET : 0.0f)
@@ -2000,6 +2020,27 @@ static uint8_t TurnMapChassis(const char *label, unsigned int leg,
 
 /* Fig. 1: vehicle centre in mm, X right and Y down from the upper left.
  * Each heading is the stopped orientation, CCW from map-down. */
+static uint8_t RequestOpeningRoute(uint8_t zone)
+{
+  uint32_t started = HAL_GetTick();
+  SetChassisStatus("ROS: SCAN...");
+  if (Vision_RequestRoute(zone) != HAL_OK)
+  {
+    SetChassisStatus("ROS: TX ERROR");
+    return 0U;
+  }
+  while (!ChassisRunAborted() && (HAL_GetTick()-started < 35000U))
+  {
+    VisionRouteState_t state = Vision_RouteState();
+    if (state == ROUTE_READY) { return 1U; }
+    if (state != ROUTE_WAIT) { break; }
+    vTaskDelay(pdMS_TO_TICKS(10U));
+  }
+  SetChassisStatus(Vision_RouteState() == ROUTE_INVALID ? "ROS: NO ROUTE" : "ROS: TIMEOUT");
+  Vision_CancelRoute();
+  return 0U;
+}
+
 static void RunMapRoute(const ChassisCalPreset_t *preset, MatchRun_t *run)
 {
   enum { FACE_LEFT = -90, FACE_DOWN = 0, FACE_RIGHT = 90, FACE_UP = 180 };
@@ -2030,16 +2071,63 @@ static void RunMapRoute(const ChassisCalPreset_t *preset, MatchRun_t *run)
   static const MapPoint_t store = {350, 1200, FACE_DOWN, "STORE"};
   static const MapPoint_t from_store = {1200, 1200, FACE_DOWN, NULL};
   /* Reuse the same stations in both batches without copying them onto the task stack. */
-  const MapPoint_t *const path[] =
+  const MapPoint_t *const fixed_path[] =
   {
     &home, &entry, &qr, &crossing,
     &raw, &rough_approach, &rough, &corner, &store, &from_store,
     &raw, &rough_approach, &rough, &corner, &store,
     &past_qr, &entry, &home
   };
-  const unsigned int legs = sizeof(path) / sizeof(path[0]) - 1U;
+  const MapPoint_t *const *path = fixed_path;
+  unsigned int legs = sizeof(fixed_path) / sizeof(fixed_path[0]) - 1U;
   unsigned int i;
   char text[24];
+
+  if (preset >= &chassis_presets[ROS_FIRST_PRESET])
+  {
+    /* Single chassis task. Keep the bounded route out of the FreeRTOS stack. */
+    static MapPoint_t via[VISION_ROUTE_MAX];
+    static const MapPoint_t *dynamic_path[VISION_ROUTE_MAX+1U];
+    const MapPoint_t *const docks[] = {&qr,&raw,&rough,&store,&raw,&rough,&store,&home};
+    const int16_t heading[] = {start,start,FACE_DOWN,FACE_RIGHT,FACE_DOWN,FACE_DOWN,FACE_RIGHT,FACE_DOWN};
+    uint8_t n = 0U, next = 0U;
+    const VisionRoutePoint_t *points = Vision_GetRoute(&n);
+    dynamic_path[0] = &home;
+    /* Check every point before the first wheel command, including both batches
+     * and the last return. Reuse station pointers for turns and Match_Visit. */
+    for (i = 0U; points != NULL && i < n && next < 8U; ++i)
+    {
+      const int x = points[i].x_mm;
+      const int y = 2400 - (int)points[i].y_mm;
+      const MapPoint_t *prev = dynamic_path[i];
+      if (x < 150 || x > 2250 || y < 150 || y > 2250 ||
+          (x == prev->x_mm && y == prev->y_mm)) { break; }
+      if (points[i].dock)
+      {
+        const MapPoint_t *stop = docks[next];
+        if (points[i].dock != next+1U || x != stop->x_mm || y != stop->y_mm ||
+            (stop == &rough && (prev->x_mm != rough_approach.x_mm ||
+                                prev->y_mm != rough_approach.y_mm))) { break; }
+        dynamic_path[i+1U] = stop;
+        ++next;
+      }
+      else
+      {
+        int16_t face = heading[next];
+        if (next == 7U && x == entry.x_mm && y == entry.y_mm) { face = start; }
+        via[i] = (MapPoint_t){(int16_t)x, (int16_t)y, face, NULL};
+        dynamic_path[i+1U] = &via[i];
+      }
+    }
+    Vision_CancelRoute();
+    if (i != n || next != 8U)
+    {
+      SetChassisStatus("ROS: BAD PATH");
+      return;
+    }
+    path = dynamic_path;
+    legs = n;
+  }
 
   for (i = 1U; i <= legs; i++)
   {
@@ -2192,6 +2280,14 @@ static void RunChassisPreset(uint8_t preset_index)
     MeasureMatchHeight((MatchHeight_t)(preset->kind - CHASSIS_PRESET_CAL_TRAY));
     return;
   }
+  if (preset_index >= ROS_FIRST_PRESET)
+  {
+    uint8_t zone = (preset->kind == CHASSIS_PRESET_MAP_ZONE1 ||
+                    preset->kind == CHASSIS_PRESET_VIS_ZONE1 ||
+                    preset->kind == CHASSIS_PRESET_MATCH_ZONE1) ? 1U : 2U;
+    if (MatchOwnsArm(preset->kind) && !MatchReady()) { return; }
+    if (!RequestOpeningRoute(zone) || ChassisRunAborted()) { return; }
+  }
   /* Capture current stationary heading as 0.00 deg and Gz stationary bias. */
   status = Chassis_CaptureHeadingZero(&g_chassis);
   if (status != CHASSIS_OK)
@@ -2304,7 +2400,7 @@ static void RunChassisPreset(uint8_t preset_index)
   if (preset->kind == CHASSIS_PRESET_TURN)
   {
     /* Only heading has been measured externally to the wheel encoders. */
-    FormatChassisDone("3/20", g_chassis.last_yaw_rel_deg);
+    FormatChassisDone("3/26", g_chassis.last_yaw_rel_deg);
     return;
   }
   (void)snprintf(prefix, sizeof(prefix), "%u/%u OK",

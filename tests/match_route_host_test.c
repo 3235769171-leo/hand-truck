@@ -10,6 +10,7 @@
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 typedef void *TaskHandle_t;
 typedef uint32_t TickType_t;
@@ -62,7 +63,16 @@ static void Mark(char c) {
 static int raw(void) { return leg==4 || leg==10; }
 static int rough(void) { return leg==6 || leg==12; }
 static int store(void) { return leg==8 || leg==14; }
+enum RouteCase { FIXED, DETOUR, CORRUPT, GAP, STALE, WRONG_ZONE, BAD_DOCK,
+                 UNREACHABLE, INCOMPLETE, BAD_VIA, DROPPED_RX, WAIT_CANCEL, OVER_WIRE, EXTRA_VIA };
+static enum RouteCase route_case;
+static unsigned requests, via_visits;
+static unsigned xx(unsigned i) {
+  if (route_case && (i==7 || i==13)) return 1200;
+  return x[i];
+}
 static int yy(unsigned i) {
+  if (route_case && (i==7 || i==13)) return 1200;
   if (i==0 || i==17) return zone==1?150:2250;
   if (i==1 || i==16) return zone==1?300:2100;
   return (int)y[i];
@@ -89,7 +99,62 @@ static void Color(unsigned color) {
   uint8_t f[]={0xcc,2,0,0,color,0xdd}; Feed(f,sizeof(f));
 }
 uint32_t HAL_GetTick(void) { return now_ms; }
+static uint16_t check_crc(const uint8_t *p, unsigned n) {
+  uint16_t crc=0xffff;
+  for (unsigned i=0;i<n;i++) {
+    crc^=(uint16_t)p[i]<<8;
+    for (unsigned b=0;b<8;b++) crc=(crc&0x8000)?(crc<<1)^0x1021:crc<<1;
+  }
+  return crc;
+}
+static void Reply(const uint8_t *p) {
+  static const uint8_t tags[]={0,0,1,0,2,0,3,0,4,0,5,0,6,0,7,0,0,8};
+  assert(p[0]==0xaa && p[1]==0x31 && p[2]==zone && p[9]==0xbb && !leg && !turns);
+  assert(check_crc(p+1,6)==(p[7]|p[8]<<8));
+  ++requests;
+  if (route_case==OVER_WIRE) {
+    printf("WIRE ");
+    for (unsigned i=0;i<10;i++) printf("%02x",p[i]);
+    puts(""); fflush(stdout);
+    for (unsigned i=0;i<17*17;i++) {
+      unsigned byte;
+      assert(scanf("%2x",&byte)==1);
+      Vision_OnRxByte((uint8_t)byte);
+    }
+    return;
+  }
+  if (route_case==WAIT_CANCEL) return;
+  for (unsigned i=1;i<=17;i++) {
+    unsigned u=xx(i), v=2400-yy(i);
+    uint8_t f[17]={0xcc,0x31,zone,p[3],p[4],p[5],p[6],17,i-1,tags[i],u,u>>8,v,v>>8,0,0,0xdd};
+    if (route_case==EXTRA_VIA) {
+      f[7]=18;
+      if (i==3) {
+        f[10]=1650&255; f[11]=1650>>8;
+        uint16_t sum=check_crc(f+1,13);
+        f[14]=sum; f[15]=sum>>8;
+        Feed(f,sizeof f);
+        f[10]=u; f[11]=u>>8;
+      }
+      if (i>=3) ++f[8];
+    }
+    if (route_case==BAD_VIA && i==13) { f[10]=0; f[11]=0; }
+    if (route_case==DROPPED_RX && i==12) Vision_OnRxError();
+    if (route_case==WRONG_ZONE) f[2]=3-zone;
+    if (route_case==STALE) f[3]^=1;
+    if (route_case==BAD_DOCK && i==14) f[10]++;
+    if (route_case==UNREACHABLE) f[7]=0;
+    if (route_case==INCOMPLETE && i==17) break;
+    if (route_case==GAP && i==5) continue;
+    uint16_t crc=check_crc(f+1,13);
+    f[14]=crc;f[15]=crc>>8;
+    if (route_case==CORRUPT && i==16) f[11]^=1;
+    Feed(f,sizeof f);
+    if (route_case==UNREACHABLE) break;
+  }
+}
 HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *u,uint8_t *p,uint16_t n,uint32_t ms) {
+  if (n==10 && p[1]==0x31) { assert(route_case && u==&uart && ms==30); Reply(p); return HAL_OK; }
   assert(u==&uart && n==3 && p[0]==0xaa && p[2]==0xbb && ms==30);
   assert(!cal);
   unsigned cmd=p[1];
@@ -150,7 +215,7 @@ static unsigned ulTaskNotifyTake(unsigned clear,uint32_t timeout) {
   }
   now_ms+=timeout;
   if (!continuous) {
-    assert(timeout==CHASSIS_SQR_PAUSE_MS || (leg==2 && timeout==MAP_STATION_PAUSE_MS));
+    assert(timeout==CHASSIS_SQR_PAUSE_MS || ((leg==2 || (route_case && (raw() || rough() || store()))) && timeout==MAP_STATION_PAUSE_MS));
     return 0;
   }
   ++frame;
@@ -159,15 +224,10 @@ static unsigned ulTaskNotifyTake(unsigned clear,uint32_t timeout) {
   if (fault==RX_ERROR && frame==2) { Vision_OnRxError(); return 0; }
   if (align_cmd==7) {
     if (raw_line_mode==1) {
-      /* RAW CC 07: S1 line level -> S2 translate (with Mecanum skew) -> MAT RE-LEVEL -> re-center & lock. */
-      if (frame==1) MatAlign(0,0,2.5f);
-      else if (frame<=4) MatAlign(0,0,0.1f);
-      else if (frame==5) MatAlign(680,390,0.1f);
-      else if (frame==6) MatAlign(640,360,2.2f);
-      else if (frame==7) MatAlign(656,360,2.2f);
-      else if (frame<=10) MatAlign(656,360,0.15f);
-      else if (frame==11) MatAlign(656,360,0.15f);
-      else MatAlign(640,360,0.15f);
+      /* RAW CC 07 with non-999 border-line angle: RAW must ignore occluded line_yaw,
+       * translate directly under WT61 IMU hold, and use MAT: IMU LEVEL end-trim without touching yaw_offset. */
+      if (frame==1) MatAlign(680,390,2.5f);
+      else MatAlign(640,360,2.2f);
     }
     else if (raw_line_mode==2) {
       /* RAW CC 07 with occluded line (999.0f) + Mecanum translation yaw skew -> MAT: IMU LEVEL end-trim. */
@@ -197,6 +257,7 @@ static unsigned ulTaskNotifyTake(unsigned clear,uint32_t timeout) {
 }
 static void vTaskDelay(uint32_t ticks) {
   now_ms+=ticks;
+  if (route_case==WAIT_CANCEL && requests && !aborted) Abort(4);
   if (cal>=1 && cal<=4 && jog_ready && jog_waiting) {
     if (jog_steps<2) {
       key_stop_at=13; KeyPress(2); key_stop_at=24;
@@ -390,11 +451,10 @@ ChassisStatus_t Chassis_SendTwist(ChassisController_t *c,const ChassisTwist_t *t
   if (t->wz_radps!=0) {
     assert((align_cmd==3 || (align_cmd==7 && raw_line_mode)) && !t->vx_mps && !t->vy_mps && t->wz_radps<0);
     c->last_yaw_rel_deg=wrap(c->last_yaw_rel_deg-0.75f);
-    if (!(align_cmd==7 && raw_line_mode==2)) correction-=0.75f;
+    if (!(align_cmd==7 && raw_line_mode)) correction-=0.75f;
   } else if (t->vx_mps!=0 || t->vy_mps!=0) {
-    assert(t->vx_mps>0 && (t->vy_mps<0 || (raw_line_mode==1 && frame==11 && t->vy_mps==0)));
-    if (align_cmd==7 && raw_line_mode==1 && frame==5) { c->last_yaw_rel_deg=wrap(c->last_yaw_rel_deg+0.75f); correction+=0.75f; }
-    if (align_cmd==7 && raw_line_mode==2 && frame==1) { c->last_yaw_rel_deg=wrap(c->last_yaw_rel_deg+1.50f); }
+    assert(t->vx_mps>0 && t->vy_mps<0);
+    if (align_cmd==7 && raw_line_mode && frame==1) { c->last_yaw_rel_deg=wrap(c->last_yaw_rel_deg+1.50f); }
     if (fault==K4_RAW) Abort(8);
   } else if (fault==BRAKE_FAIL && accel==MAT_ALIGN_BRAKE_ACCEL) return CHASSIS_ERR_UART;
   return CHASSIS_OK;
@@ -410,7 +470,13 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *c,float dx,float dy,floa
   assert(near(wrap(yaw-c->last_yaw_rel_deg),0));
   if (arm) assert(near(g_mech.current.lift_mm,90) && near(g_mech.current.pan_deg,0));
   float r=heading()*0.01745329252f;
-  assert((int)x[leg]+(int)lroundf(1000*(dx*sinf(r)+dy*cosf(r)))==(int)x[leg+1]);
+  if (route_case==EXTRA_VIA && leg==2) {
+    assert(near(0,dx) && near(zone==1?-.45f:.45f,dy));
+    if (++via_visits==1) return CHASSIS_OK;
+    assert(via_visits==2);
+  } else {
+    assert((int)xx(leg)+(int)lroundf(1000*(dx*sinf(r)+dy*cosf(r)))==(int)xx(leg+1));
+  }
   assert(yy(leg)+(int)lroundf(1000*(dx*cosf(r)-dy*sinf(r)))==yy(leg+1));
   leg++;
   if (leg==4 && fault==K3_AFTER_MOVE) Abort(4);
@@ -449,7 +515,33 @@ static void Reset(unsigned z, unsigned use_arm, enum Fault how) {
 int main(void) {
   (void)StartMechTask;
   (void)returning;
-  assert(CHASSIS_PRESET_COUNT==20);
+  assert(CHASSIS_PRESET_COUNT==26);
+  if (getenv("ROS_LINK_TEST")) {
+    Reset(1,1,NORMAL);route_case=OVER_WIRE;chassis_preset_index=24;Run();
+    assert(requests==1 && leg==17 && count==6 && grip_count==12 && strstr(chassis_status_line,"HOME 6/6 OK"));
+    puts("PASS | PTY -> USART1 -> K3 full match, both 2-5-4, 6 visits, 12 grips and HOME");
+    return 0;
+  }
+  for (unsigned mode=0;mode<3;mode++) for (unsigned z=1;z<=2;z++) {
+    Reset(z,mode==2,NORMAL);requests=0;route_case=DETOUR;
+    chassis_preset_index=20+mode*2+z-1;Run();
+    assert(requests==1 && leg==17 && count==(mode?6U:0U) && grip_count==(arm?12U:0U));
+    assert(strstr(chassis_status_line,"HOME") && !held && !mode_active);
+  }
+  for (unsigned z=1;z<=2;z++) {
+    Reset(z,1,NORMAL);requests=via_visits=0;route_case=EXTRA_VIA;
+    chassis_preset_index=24+z-1;Run();
+    assert(requests==1 && via_visits==2 && leg==17 && count==6 && grip_count==12);
+    assert(strstr(chassis_status_line,"HOME 6/6 OK"));
+  }
+  for (unsigned failure=CORRUPT;failure<=WAIT_CANCEL;failure++) {
+    Reset(1,1,NORMAL);requests=0;route_case=(enum RouteCase)failure;
+    chassis_preset_index=24;Run();
+    assert(requests==1 && !leg && !turns && !count && !servo_requests && !trace_n);
+    assert(failure==WAIT_CANCEL?aborted:(strstr(chassis_status_line,"ROS:")!=NULL));
+  }
+  route_case=FIXED;
+  puts("PASS | ROS Z1+Z2 MAP/VIS/RUN, CRC, missing, stale, zone, dock, blocked, timeout, cancel");
   /* Verify compile-time hardcoded defaults directly before any Reset(). */
   assert(near(match_cal.travel_mm[MATCH_TRAY_PICK], 78.43f));
   assert(near(match_cal.travel_mm[MATCH_ROUGH_PLACE], 180.40f));
@@ -506,7 +598,7 @@ int main(void) {
   top_waits=0;
   if (!setjmp(finished)) StartMechTask(NULL);
   assert(emergency_count==1 && !g_mech.homed && !mech_busy);
-  /* Verify 19/20 SCAN MOTOR ID probes U3 and U2 without IMU or arm home. */
+  /* Verify 19/26 SCAN MOTOR ID probes U3 and U2 without IMU or arm home. */
   Reset(1,0,NORMAL);
   arm_test=1;
   scan_u3_mask = (1U<<1)|(1U<<2)|(1U<<3)|(1U<<5);
@@ -515,9 +607,9 @@ int main(void) {
   Run();
   assert(!strcmp(chassis_status_line, "U3: 1 2 3 5"));
   assert(!strcmp(mech_status_line, "U2: ID=2 F=03"));
-  puts("PASS | 19/20 SCAN MOTOR ID probes USART3 (1..32) and USART2 (1..16) and displays on OLED");
+  puts("PASS | 19/26 SCAN MOTOR ID probes USART3 (1..32) and USART2 (1..16) and displays on OLED");
 
-  /* Verify 20/20 M5 -> EMM FW sends 0xD5 switch and verifies 0-RPM 0xF6 (and reports errors). */
+  /* Verify 20/26 M5 -> EMM FW sends 0xD5 switch and verifies 0-RPM 0xF6 (and reports errors). */
   Reset(1,0,NORMAL);
   arm_test=1;
   scan_u2_mask = (1U<<1);
@@ -536,7 +628,7 @@ int main(void) {
   assert(m4_fw_calls==1 && m4_f6_calls==0);
   assert(!strcmp(chassis_status_line, "M5 D5 ERR (NO EMM)"));
   assert(!strcmp(mech_status_line, "D5 RX:01 00 EE 6B"));
-  puts("PASS | 20/20 M5 -> EMM FW switches M5 to Emm, probes 0-RPM 0xF6, and displays raw RX on error");
+  puts("PASS | 20/26 M5 -> EMM FW switches M5 to Emm, probes 0-RPM 0xF6, and displays raw RX on error");
 
   /* Verify 18/18 TEST PICK/PUT runs standalone (no IMU, no chassis, no vision). */
   Reset(1,1,NORMAL);
@@ -568,16 +660,16 @@ int main(void) {
   assert(strstr(chassis_status_line,"HOME 6/6 OK"));
   puts("PASS | YOLO coarse ring_2 center (no OpenCV red circle) settles after 10 frames and completes full match");
 
-  /* Verify RAW CC 07 border-line leveling, MAT->RE-LEVEL after Mecanum skew, and yaw_offset update at RAW. */
+  /* Verify RAW CC 07 ignores occluded border-line yaw even when non-999, uses IMU end-trim, and never corrupts yaw_offset. */
   for (unsigned z=1;z<=2;z++) {
     Reset(z,1,NORMAL);
     raw_line_mode=1;
     Run();
     assert(leg==17 && count==6 && turns==(z==1?8U:9U) && grip_count==12 && !mode_active && !held);
-    assert(near(heading(),z==1?0:180) && near(correction,-4.5f));
+    assert(near(heading(),z==1?0:180) && near(correction,-3.0f));
     assert(strstr(chassis_status_line,"HOME 6/6 OK"));
   }
-  puts("PASS | RAW CC 07 border-line S1 level + MAT->RE-LEVEL after Mecanum slip + yaw_offset update at RAW");
+  puts("PASS | RAW CC 07 ignores non-999 border-line yaw and completes with IMU end-trim + clean yaw_offset");
 
   /* Verify RAW IMU fallback end-trim corrects Mecanum translation skew when border line is occluded (999.0f). */
   Reset(1,1,NORMAL);

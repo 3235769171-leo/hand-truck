@@ -86,6 +86,7 @@ typedef struct
   float yaw_err_int_deg_s;
   uint8_t heading_zero_valid;
   uint8_t fault_motor;
+  uint16_t turn_drift_mm;
   volatile uint8_t abort_requested;
 } ChassisController_t;
 

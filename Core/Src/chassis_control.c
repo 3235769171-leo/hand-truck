@@ -13,6 +13,11 @@
 #define CHASSIS_ZERO_AVG_SAMPLES  10U
 #define CHASSIS_ZERO_SAMPLE_MS    15U
 #define CHASSIS_END_TRIM_TIMEOUT  1500U
+#define CHASSIS_TURN_ACCEL_RADPS2  2.5f
+#define CHASSIS_TURN_CENTER_KP     10.0f
+#define CHASSIS_TURN_DEADBAND_M    0.0005f
+#define CHASSIS_TURN_CORRECTION_MPS 0.035f
+#define CHASSIS_TURN_DRIFT_LIMIT_M 0.015f
 
 static float Chassis_Clamp(float value, float low, float high)
 {
@@ -189,7 +194,7 @@ float Chassis_ComputeYawRateCmd(const ChassisControlParams_t *params,
                        params->max_turn_wz_radps);
 }
 
-static ChassisStatus_t Chassis_SampleWt61(const ChassisController_t *ctrl,
+static ChassisStatus_t Chassis_SampleWt61(ChassisController_t *ctrl,
                                           float *raw_yaw_deg,
                                           float *raw_gz_dps,
                                           uint8_t *gz_fresh)
@@ -209,6 +214,7 @@ static ChassisStatus_t Chassis_SampleWt61(const ChassisController_t *ctrl,
     return CHASSIS_ERR_IMU_TIMEOUT;
   }
 
+  ctrl->last_yaw_ms = sample.updated_ms[2];
   *raw_yaw_deg = (float)sample.raw[2][2] * (180.0f / 32768.0f);
   if (((sample.valid & (1U << 1)) != 0U) &&
       ((uint32_t)(now_ms - sample.updated_ms[1]) <= ctrl->params.imu_timeout_ms))
@@ -237,7 +243,9 @@ ChassisStatus_t Chassis_CaptureHeadingZero(ChassisController_t *ctrl)
   {
     return CHASSIS_ERR_PARAM;
   }
-  ctrl->abort_requested = 0U;
+  /* Only accepting a new K3 run clears an abort. Never lose a stop that
+   * arrived between two segments or before starting an end trim. */
+  if (ctrl->abort_requested) { return CHASSIS_ERR_ABORTED; }
 
   for (sample_idx = 0U; sample_idx < CHASSIS_ZERO_AVG_SAMPLES; sample_idx++)
   {
@@ -325,18 +333,27 @@ static ChassisStatus_t Chassis_EnableWheels(ChassisController_t *ctrl)
 }
 
 static ChassisStatus_t Chassis_ReadWheelCounts(ChassisController_t *ctrl,
-                                               int64_t counts[CHASSIS_WHEEL_COUNT])
+                                               int64_t counts[CHASSIS_WHEEL_COUNT],
+                                               uint32_t *read_ms)
 {
   uint8_t i;
 
   for (i = 0U; i < CHASSIS_WHEEL_COUNT; i++)
   {
     uint8_t motor = (uint8_t)(MOTOR_ID_1 + i);
+    if (ctrl->abort_requested != 0U)
+    {
+      return CHASSIS_ERR_ABORTED;
+    }
     if (Motor_UART_ReadEncoderCounts((MotorId_t)motor, &counts[i],
                                      ctrl->params.uart_timeout_ms) != HAL_OK)
     {
       ctrl->fault_motor = motor;
       return CHASSIS_ERR_UART;
+    }
+    if (read_ms != NULL)
+    {
+      read_ms[i] = HAL_GetTick();
     }
   }
   return CHASSIS_OK;
@@ -361,10 +378,10 @@ static float Chassis_CountsToAlongDist(const ChassisKinematicsConfig_t *kin,
   float sum_s = 0.0f;
   uint8_t i;
 
-  w[0] = fabsf(ux - uy); /* M1 FL */
-  w[1] = fabsf(ux + uy); /* M2 FR */
-  w[2] = fabsf(ux - uy); /* M3 RR */
-  w[3] = fabsf(ux + uy); /* M4 RL */
+  w[0] = fabsf(ux - uy); /* M1 */
+  w[1] = fabsf(ux + uy); /* M2 */
+  w[2] = fabsf(ux - uy); /* M3 */
+  w[3] = fabsf(ux + uy); /* M4 */
 
   for (i = 0U; i < CHASSIS_WHEEL_COUNT; i++)
   {
@@ -408,6 +425,7 @@ ChassisStatus_t Chassis_SendTwist(ChassisController_t *ctrl,
   for (i = 0U; i < CHASSIS_WHEEL_COUNT; i++)
   {
     uint8_t motor = (uint8_t)(MOTOR_ID_1 + i);
+    if (ctrl->abort_requested) { return CHASSIS_ERR_ABORTED; }
     if (Motor_UART_SetSpeed((MotorId_t)motor, cmd.dir[i], cmd.speed_rpm[i],
                             eff_accel, 1U) != HAL_OK)
     {
@@ -415,6 +433,7 @@ ChassisStatus_t Chassis_SendTwist(ChassisController_t *ctrl,
       return CHASSIS_ERR_UART;
     }
   }
+  if (ctrl->abort_requested) { return CHASSIS_ERR_ABORTED; }
   if (Motor_UART_StartSyncedBus(MOTOR_ID_1) != HAL_OK)
   {
     ctrl->fault_motor = MOTOR_ID_1;
@@ -457,7 +476,9 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *ctrl,
     return CHASSIS_ERR_PARAM;
   }
 
-  ctrl->abort_requested = 0U;
+  /* Only accepting a new K3 run clears an abort. Never lose a stop that
+   * arrived between two segments or before starting an end trim. */
+  if (ctrl->abort_requested) { return CHASSIS_ERR_ABORTED; }
   ctrl->fault_motor = 0U;
   ctrl->yaw_err_int_deg_s = 0.0f;
   target_dist = hypotf(dx_m, dy_m);
@@ -482,7 +503,7 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *ctrl,
   {
     return status;
   }
-  status = Chassis_ReadWheelCounts(ctrl, start_counts);
+  status = Chassis_ReadWheelCounts(ctrl, start_counts, NULL);
   if (status != CHASSIS_OK)
   {
     Chassis_StopImmediate(ctrl);
@@ -511,7 +532,7 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *ctrl,
       return status;
     }
 
-    status = Chassis_ReadWheelCounts(ctrl, cur_counts);
+    status = Chassis_ReadWheelCounts(ctrl, cur_counts, NULL);
     if (status != CHASSIS_OK)
     {
       Chassis_StopImmediate(ctrl);
@@ -524,18 +545,18 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *ctrl,
     if (rem_along_m <= ctrl->params.pos_tolerance_m)
     {
       Chassis_StopImmediate(ctrl);
-      if ((ctrl->abort_requested == 0U) &&
-          (Chassis_UpdateImu(ctrl) == CHASSIS_OK) &&
+      if (ctrl->abort_requested != 0U)
+      {
+        return CHASSIS_ERR_ABORTED;
+      }
+      status = Chassis_UpdateImu(ctrl);
+      if ((status == CHASSIS_OK) &&
           (fabsf(Chassis_WrapDeg180(hold_yaw_deg - ctrl->last_yaw_rel_deg)) >
            ctrl->params.turn_tolerance_deg))
       {
-        status = Chassis_TurnToYaw(ctrl, hold_yaw_deg, CHASSIS_END_TRIM_TIMEOUT);
-        if (status == CHASSIS_ERR_ABORTED)
-        {
-          return status;
-        }
+        return Chassis_TurnToYaw(ctrl, hold_yaw_deg, CHASSIS_END_TRIM_TIMEOUT);
       }
-      return CHASSIS_OK;
+      return status;
     }
 
     if ((uint32_t)(HAL_GetTick() - start_ms) >= timeout_ms)
@@ -570,12 +591,148 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *ctrl,
   }
 }
 
+/* Encoder position reports can have a different polarity from the motor DIR
+ * setting. Learn their signs from the initial pure spin, before any correction. */
+typedef struct
+{
+  int64_t counts[CHASSIS_WHEEL_COUNT];
+  int8_t sign[CHASSIS_WHEEL_COUNT];
+  uint8_t stalled[CHASSIS_WHEEL_COUNT];
+  uint32_t sample_ms;
+  float speed_mps;
+  float yaw_deg;
+  float x_m;
+  float y_m;
+} TurnCenter_t;
+
+static ChassisStatus_t Chassis_UpdateTurnCenter(ChassisController_t *ctrl,
+                                                TurnCenter_t *center,
+                                                float last_wz)
+{
+  int64_t counts[CHASSIS_WHEEL_COUNT];
+  uint32_t read_ms[CHASSIS_WHEEL_COUNT];
+  float rpm[CHASSIS_WHEEL_COUNT];
+  ChassisTwist_t measured;
+  ChassisStatus_t status;
+  const float m_per_count = CHASSIS_TWO_PI * ctrl->kinematics.wheel_radius_m /
+      (CHASSIS_ENC_COUNTS_PER_REV * ctrl->kinematics.gear_ratio);
+  float shortest = 1.0f;
+  float longest = 0.0f;
+
+  /* Use the latest yaw available after the four serial position queries. */
+  status = Chassis_ReadWheelCounts(ctrl, counts, read_ms);
+  if (status == CHASSIS_OK)
+  {
+    status = Chassis_UpdateImu(ctrl);
+  }
+  if (status != CHASSIS_OK)
+  {
+    return status;
+  }
+  if ((center->sign[0] == 0) && (last_wz == 0.0f))
+  {
+    center->sample_ms = read_ms[0];
+    center->yaw_deg = ctrl->last_yaw_rel_deg;
+    (void)memcpy(center->counts, counts, sizeof(center->counts));
+    return CHASSIS_OK;
+  }
+
+  /* Use the actual observation interval, including the first few samples
+   * collected while identifying encoder polarity. */
+  const uint32_t interval_ms = read_ms[0] - center->sample_ms;
+  const float dt_s = (float)interval_ms * 0.001f;
+  if (interval_ms == 0U)
+  {
+    return CHASSIS_OK;
+  }
+  for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+  {
+    float delta = (float)(counts[i] - center->counts[i]);
+    /* Interpolate to the first reply's timestamp. The UART reads are sequential. */
+    const uint32_t span = read_ms[i] - center->sample_ms;
+    if ((read_ms[i] != read_ms[0]) && (span != 0U))
+    {
+      delta = roundf(delta * (float)interval_ms / (float)span);
+      counts[i] = center->counts[i] + (int64_t)delta;
+    }
+    const float travel = fabsf(delta) * m_per_count;
+    shortest = fminf(shortest, travel);
+    longest = fmaxf(longest, travel);
+    /* At normal turn speed even the largest correction leaves every wheel
+     * moving. Reject a stuck encoder before it causes a false translation. */
+    if ((fabsf(last_wz) >= 0.40f) && (travel < 0.0001f))
+    {
+      if (++center->stalled[i] >= 3U)
+      {
+        ctrl->fault_motor = (uint8_t)(MOTOR_ID_1 + i);
+        return CHASSIS_ERR_TURN_DRIFT;
+      }
+    }
+    else
+    {
+      center->stalled[i] = 0U;
+    }
+    rpm[i] = delta * (60.0f / (CHASSIS_ENC_COUNTS_PER_REV * dt_s));
+  }
+
+  if (center->sign[0] == 0)
+  {
+    const ChassisTwist_t spin = {0.0f, 0.0f, last_wz};
+    ChassisWheelCommand_t expected;
+    if (shortest < CHASSIS_TURN_DEADBAND_M)
+    {
+      /* Keep the original counts until all four have moved past start-up jitter. */
+      return (longest > 0.012f) ? CHASSIS_ERR_TURN_DRIFT : CHASSIS_OK;
+    }
+    if (!ChassisKinematics_Inverse(&ctrl->kinematics, &spin, &expected))
+    {
+      return CHASSIS_ERR_PARAM;
+    }
+    for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+    {
+      center->sign[i] = (rpm[i] * expected.signed_rpm[i] > 0.0f) ? 1 : -1;
+    }
+  }
+
+  center->sample_ms = read_ms[0];
+  /* Keep the learned signs even when one or more wheels reverse during braking. */
+  for (uint8_t i = 0U; i < CHASSIS_WHEEL_COUNT; ++i)
+  {
+    rpm[i] *= center->sign[i];
+    center->counts[i] = counts[i];
+  }
+  if (!ChassisKinematics_Forward(&ctrl->kinematics, rpm, &measured))
+  {
+    return CHASSIS_ERR_PARAM;
+  }
+  center->speed_mps = hypotf(measured.vx_mps, measured.vy_mps);
+
+  /* Express the accumulated position error in the rotating body frame.
+   * Split this sample's translation across the two headings. */
+  const float step = Chassis_WrapDeg180(ctrl->last_yaw_rel_deg - center->yaw_deg) *
+                     (CHASSIS_TWO_PI / 360.0f);
+  const float c = cosf(step);
+  const float s = sinf(step);
+  const float hx = measured.vx_mps * dt_s * 0.5f;
+  const float hy = measured.vy_mps * dt_s * 0.5f;
+  const float x = center->x_m + hx;
+  const float y = center->y_m + hy;
+  center->x_m = c * x + s * y + hx;
+  center->y_m = c * y - s * x + hy;
+  center->yaw_deg = ctrl->last_yaw_rel_deg;
+  return CHASSIS_OK;
+}
+
 ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *ctrl,
                                   float target_yaw_deg,
                                   uint32_t timeout_ms)
 {
+  TurnCenter_t center = {0};
+  float previous_wz = 0.0f;
   uint8_t settled_count = 0U;
+  uint32_t settled_ms = 0U;
   uint32_t start_ms;
+  uint32_t prev_ms;
   ChassisStatus_t status;
 
   if ((ctrl == NULL) || !isfinite(target_yaw_deg))
@@ -583,7 +740,9 @@ ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *ctrl,
     return CHASSIS_ERR_PARAM;
   }
 
-  ctrl->abort_requested = 0U;
+  /* Only accepting a new K3 run clears an abort. Never lose a stop that
+   * arrived between two segments or before starting an end trim. */
+  if (ctrl->abort_requested) { return CHASSIS_ERR_ABORTED; }
   ctrl->fault_motor = 0U;
   ctrl->yaw_err_int_deg_s = 0.0f;
 
@@ -596,41 +755,63 @@ ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *ctrl,
     }
   }
 
+  start_ms = HAL_GetTick();
   status = Chassis_EnableWheels(ctrl);
   if (status != CHASSIS_OK)
   {
+    Chassis_StopImmediate(ctrl);
     return status;
   }
-
-  start_ms = HAL_GetTick();
+  prev_ms = HAL_GetTick() - ctrl->params.control_period_ms;
   for (;;)
   {
     uint32_t tick_ms = HAL_GetTick();
-    float err_deg;
     ChassisTwist_t twist = {0.0f, 0.0f, 0.0f};
+    float err_deg, offset, dt_s, rate_step;
 
     if (ctrl->abort_requested != 0U)
     {
-      Chassis_StopImmediate(ctrl);
-      return CHASSIS_ERR_ABORTED;
+      status = CHASSIS_ERR_ABORTED;
+      break;
     }
 
-    status = Chassis_UpdateImu(ctrl);
+    dt_s = Chassis_Clamp((float)(tick_ms - prev_ms) * 0.001f, 0.001f, 0.100f);
+    prev_ms = tick_ms;
+    status = Chassis_UpdateTurnCenter(ctrl, &center, previous_wz);
     if (status != CHASSIS_OK)
     {
-      Chassis_StopImmediate(ctrl);
-      return status;
+      break;
+    }
+    if (ctrl->abort_requested != 0U)
+    {
+      status = CHASSIS_ERR_ABORTED;
+      break;
+    }
+    if ((uint32_t)(HAL_GetTick() - start_ms) >= timeout_ms)
+    {
+      status = CHASSIS_ERR_TIMEOUT;
+      break;
     }
 
     err_deg = Chassis_WrapDeg180(target_yaw_deg - ctrl->last_yaw_rel_deg);
-    if ((fabsf(err_deg) <= ctrl->params.turn_tolerance_deg) &&
-        (fabsf(ctrl->last_gz_clean_dps) <= ctrl->params.turn_settle_dps))
+    offset = hypotf(center.x_m, center.y_m);
+    if (offset > CHASSIS_TURN_DRIFT_LIMIT_M)
     {
-      settled_count++;
-      if (settled_count >= ctrl->params.turn_settle_ticks)
+      status = CHASSIS_ERR_TURN_DRIFT;
+      break;
+    }
+    if ((fabsf(err_deg) <= ctrl->params.turn_tolerance_deg) &&
+        (fabsf(ctrl->last_gz_clean_dps) <= ctrl->params.turn_settle_dps) &&
+        (offset <= ctrl->params.pos_tolerance_m) && (center.speed_mps <= 0.010f))
+    {
+      /* A repeated WT61 frame is not another settled measurement. */
+      if ((settled_count == 0U) || (settled_ms != ctrl->last_yaw_ms))
       {
-        Chassis_StopImmediate(ctrl);
-        return CHASSIS_OK;
+        settled_ms = ctrl->last_yaw_ms;
+        if (++settled_count >= ctrl->params.turn_settle_ticks)
+        {
+          break;
+        }
       }
     }
     else
@@ -638,28 +819,50 @@ ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *ctrl,
       settled_count = 0U;
     }
 
-    if ((uint32_t)(HAL_GetTick() - start_ms) >= timeout_ms)
+    /* Anticipate one command interval plus half a sample when approaching.
+     * Always use the measured yaw (above) to decide when we have arrived. */
+    float predicted_yaw = ctrl->last_yaw_rel_deg;
+    if (err_deg * ctrl->last_gz_clean_dps > 0.0f)
     {
-      Chassis_StopImmediate(ctrl);
-      return CHASSIS_ERR_TIMEOUT;
+      const float age_s = (float)(HAL_GetTick() - ctrl->last_yaw_ms) * 0.001f;
+      const float advance = ctrl->last_gz_clean_dps * (age_s + 1.5f * dt_s);
+      predicted_yaw += Chassis_Clamp(advance, -fabsf(err_deg), fabsf(err_deg));
+    }
+    twist.wz_radps = Chassis_ComputeYawRateCmd(
+        &ctrl->params, target_yaw_deg, predicted_yaw, ctrl->last_gz_clean_dps,
+        dt_s, &ctrl->yaw_err_int_deg_s, 1U);
+    /* At the 180-degree seam, gyro noise must not reverse the initial spin. */
+    if ((fabsf(err_deg) > 177.0f) && (previous_wz * twist.wz_radps < 0.0f))
+    {
+      twist.wz_radps = -twist.wz_radps;
+    }
+    /* Ramp up gently. Keep braking and stop commands responsive. */
+    rate_step = CHASSIS_TURN_ACCEL_RADPS2 * dt_s;
+    twist.wz_radps = Chassis_Clamp(twist.wz_radps, fminf(0.0f, previous_wz) - rate_step,
+                                   fmaxf(0.0f, previous_wz) + rate_step);
+    previous_wz = twist.wz_radps;
+    if (offset > CHASSIS_TURN_DEADBAND_M)
+    {
+      float gain = fminf(CHASSIS_TURN_CENTER_KP, CHASSIS_TURN_CORRECTION_MPS / offset);
+      if (twist.wz_radps != 0.0f)
+      {
+        /* Keep at least half the spin speed on every wheel during a turn.
+         * The largest contribution from translation is |vx| + |vy|. */
+        const float k = ctrl->kinematics.half_length_m + ctrl->kinematics.half_width_m;
+        const float limit = 0.5f * k * fabsf(twist.wz_radps);
+        gain = fminf(gain, limit / (fabsf(center.x_m) + fabsf(center.y_m)));
+      }
+      twist.vx_mps = -gain * center.x_m;
+      twist.vy_mps = -gain * center.y_m;
     }
 
-    twist.wz_radps = Chassis_ComputeYawRateCmd(
-        &ctrl->params, target_yaw_deg, ctrl->last_yaw_rel_deg,
-        ctrl->last_gz_clean_dps, (float)ctrl->params.control_period_ms * 0.001f,
-        &ctrl->yaw_err_int_deg_s, 1U);
     status = Chassis_ApplyTwist(ctrl, &twist);
     if (status != CHASSIS_OK)
     {
-      Chassis_StopImmediate(ctrl);
-      return status;
+      break;
     }
-
     Chassis_WaitNextPeriod(tick_ms, ctrl->params.control_period_ms);
-    if (ctrl->abort_requested != 0U)
-    {
-      Chassis_StopImmediate(ctrl);
-      return CHASSIS_ERR_ABORTED;
-    }
   }
+  Chassis_StopImmediate(ctrl);
+  return status;
 }

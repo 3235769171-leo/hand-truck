@@ -47,7 +47,8 @@ typedef enum
   CHASSIS_ERR_IMU_TIMEOUT,
   CHASSIS_ERR_UART,
   CHASSIS_ERR_TIMEOUT,
-  CHASSIS_ERR_ABORTED
+  CHASSIS_ERR_ABORTED,
+  CHASSIS_ERR_TURN_DRIFT
 } ChassisStatus_t;
 
 typedef struct
@@ -80,6 +81,7 @@ typedef struct
   float yaw_zero_deg;
   float gz_bias_dps;
   float last_yaw_rel_deg;
+  uint32_t last_yaw_ms;
   float last_gz_clean_dps;
   float yaw_err_int_deg_s;
   uint8_t heading_zero_valid;
@@ -132,7 +134,8 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *ctrl,
                                    uint32_t timeout_ms);
 
 /*
- * Closed-loop in-place rotation to target_yaw_deg (relative to yaw_zero_deg).
+ * Turn to target_yaw_deg relative to yaw_zero_deg. Hold the centre using
+ * encoder odometry while WT61 controls heading.
  */
 ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *ctrl,
                                   float target_yaw_deg,

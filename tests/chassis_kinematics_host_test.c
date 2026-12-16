@@ -52,18 +52,34 @@ int main(void)
   assert(cmd.speed_rpm[0] == 126U && cmd.speed_rpm[1] == 126U &&
          cmd.speed_rpm[2] == 126U && cmd.speed_rpm[3] == 126U);
 
-  /* 4. Pure CCW rotation (+wz): left wheels M1/M4 (-), right wheels M2/M3 (+), dir {1,0,0,0}. */
-  twist.vx_mps = 0.0f;
-  twist.vy_mps = 0.0f;
-  twist.wz_radps = 1.0f;
+  /* Reverse (+x inverted) must change all four direction bits. */
+  twist.vx_mps = -0.5f;
   assert(ChassisKinematics_Inverse(&cfg, &twist, &cmd) == 1U);
-  /* v = K * 1.0 = 0.21375 m/s -> 53.715 RPM -> 54 */
-  assert(cmd.signed_rpm[0] < 0.0f && cmd.signed_rpm[3] < 0.0f);
-  assert(cmd.signed_rpm[1] > 0.0f && cmd.signed_rpm[2] > 0.0f);
-  assert(cmd.dir[0] == 1U && cmd.dir[1] == 0U &&
-         cmd.dir[2] == 0U && cmd.dir[3] == 0U);
-  assert(cmd.speed_rpm[0] == 54U && cmd.speed_rpm[1] == 54U &&
-         cmd.speed_rpm[2] == 54U && cmd.speed_rpm[3] == 54U);
+  assert(cmd.dir[0] == 1U && cmd.dir[1] == 1U &&
+         cmd.dir[2] == 1U && cmd.dir[3] == 0U);
+
+  /* Wheel order FL, RL, RR, FR. Both left wheels reverse for a CCW turn. */
+  for (int sign = -1; sign <= 1; sign += 2)
+  {
+    const uint8_t ccw_dir[4] = {1U, 1U, 0U, 1U};
+    const float wheel_rpm = 60.0f * 0.21375f / (3.14159265f * 0.076f) * sign;
+    const float measured[4] = {-wheel_rpm, -wheel_rpm, wheel_rpm, wheel_rpm};
+    twist.vx_mps = 0.0f;
+    twist.vy_mps = 0.0f;
+    twist.wz_radps = (float)sign;
+    assert(ChassisKinematics_Inverse(&cfg, &twist, &cmd));
+    for (int i = 0; i < 4; ++i)
+    {
+      assert(cmd.dir[i] == (ccw_dir[i] ^ (sign < 0)));
+      assert(cmd.speed_rpm[i] == 54U);
+      AssertNear(cmd.signed_rpm[i], measured[i], 1e-5f);
+    }
+    /* Use analytically computed input, independent of the inverse output. */
+    assert(ChassisKinematics_Forward(&cfg, measured, &recovered));
+    AssertNear(recovered.vx_mps, 0.0f, 1e-6f);
+    AssertNear(recovered.vy_mps, 0.0f, 1e-6f);
+    AssertNear(recovered.wz_radps, (float)sign, 1e-6f);
+  }
 
   /* 5. Combined motion + Forward(Inverse(twist)) round-trip. */
   twist.vx_mps = 0.35f;
@@ -82,7 +98,7 @@ int main(void)
   twist.wz_radps = 2.0f;
   assert(ChassisKinematics_Inverse(&cfg, &twist, &cmd) == 1U);
   assert(cmd.saturated == 1U);
-  assert(cmd.speed_rpm[1] == 300U); /* M2 has max magnitude vx + vy + K*wz */
+  assert(cmd.speed_rpm[3] == 300U); /* M4 has max magnitude vx + vy + K*wz */
   assert(ChassisKinematics_Forward(&cfg, cmd.signed_rpm, &recovered) == 1U);
   AssertNear(recovered.vy_mps / recovered.vx_mps,
              twist.vy_mps / twist.vx_mps, 1e-5f);

@@ -104,6 +104,23 @@ int main(void)
   for (size_t i = 0; i < sizeof(mat_frame); i++) { Vision_OnRxByte(mat_frame[i]); }
   Vision_GetData(&snap);
   assert(snap.mat_updated == 1U && snap.mat_down == 3U);
+  /* Switching mode or a receive fault must invalidate all frame types. */
+  for (size_t i=0; i<sizeof(tt_frame); ++i) { Vision_OnRxByte(tt_frame[i]); }
+  for (size_t i=0; i<sizeof(ring_frame); ++i) { Vision_OnRxByte(ring_frame[i]); }
+  Vision_OnRxError();
+  Vision_GetData(&snap);
+  assert(!snap.mat_updated && !snap.ring_updated && !snap.turntable_updated && snap.rx_error_count == 1U);
+  for (size_t i=0; i<4; ++i) { Vision_OnRxByte(ring_frame[i]); }
+  assert(Vision_SendCmd(VISION_CMD_RING_EMPTY)==HAL_OK);
+  for (size_t i=4; i<sizeof(ring_frame); ++i) { Vision_OnRxByte(ring_frame[i]); }
+  Vision_GetData(&snap);
+  assert(!snap.ring_updated);
+  /* AA 55 inside an angle belongs to the binary frame, never to QR text. */
+  const uint8_t mixed[] = {0xcc,3,128,2,104,1,0xaa,0x55,0,0x3f,0xdd};
+  for (size_t i=0; i<sizeof(mixed); ++i) { assert(Vision_OnRxByte(mixed[i])); }
+  Vision_GetData(&snap);
+  assert(snap.ring_updated && snap.ring_yaw_deg > 0.5f && snap.ring_yaw_deg < 0.51f);
+  assert(!Vision_OnRxByte(0xaa) && !Vision_OnRxByte(0x55));
   puts("Vision UART: fresh material requests, RX resync, 0xAA TX and 18B task code passed");
   return 0;
 }

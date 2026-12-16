@@ -4,18 +4,14 @@
 #include <stdint.h>
 
 /*
- * Mecanum chassis geometry and ROS2 REP-103 conventions:
- *   +x : forward (towards motors 4 and 3)
- *   +y : left
- *   +wz: counter-clockwise (turn left)
- *
- * Wheel array index matches MOTOR_ID_1 .. MOTOR_ID_4 (hardware-verified):
- *   [0] M1: front-left  (FL)
- *   [1] M2: front-right (FR)
- *   [2] M3: rear-right  (RR)
- *   [3] M4: rear-left   (RL)
- *
- * Roller layout: top-view X-type.
+ * Body frame: +x forward, +y left, +wz counter-clockwise.
+ * Wheel arrays use motor address order M1..M4. Viewed from above:
+ *              front (+x)
+ *   left (+y)  M1     M4   right
+ *              M2     M3
+ * Emm DIR bits in address order, with M4 wired for forward = 1:
+ *   forward 0001, reverse 1110, strafe left 1011, strafe right 0100.
+ *   centre turn left 1101, centre turn right 0010.
  */
 #define CHASSIS_WHEEL_COUNT           4U
 #define CHASSIS_WHEEL_DIAMETER_M      0.076f

@@ -53,6 +53,7 @@ typedef struct
 
   uint8_t last_rx_cmd;
   uint32_t rx_frame_count;
+  uint32_t rx_error_count;
 } VisionData_t;
 
 typedef struct
@@ -70,7 +71,8 @@ uint8_t Vision_FeedByte(VisionParser_t *parser, uint8_t byte, uint32_t now_ms);
 
 /* STM32 FreeRTOS / HAL interface on USART1. */
 void Vision_Init(UART_HandleTypeDef *huart);
-void Vision_OnRxByte(uint8_t byte);
+/* Returns 1 for bytes consumed by a binary frame (including AA 55 in floats). */
+uint8_t Vision_OnRxByte(uint8_t byte);
 void Vision_OnRxError(void);
 void Vision_GetData(VisionData_t *out);
 void Vision_ClearUpdatedFlags(uint8_t cmd_mask);

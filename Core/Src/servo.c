@@ -25,6 +25,8 @@
 static uint8_t servo1_started;
 static TaskHandle_t servo1_task;
 static uint8_t servo1_busy;
+static volatile uint8_t servo1_hold;
+static volatile uint8_t servo1_last_ok;
 static uint16_t servo1_target_us;
 /* Last successfully commanded pulse, not measured shaft position. */
 static uint16_t servo1_command_us;
@@ -50,6 +52,7 @@ static HAL_StatusTypeDef Servo1_MoveSmooth(uint16_t target_us)
   {
     return HAL_ERROR;
   }
+  if (servo1_hold) { return HAL_ERROR; }
   if (delta == 0) { return HAL_OK; }
   if (ramp_distance > max_ramp_distance)
   {
@@ -72,6 +75,7 @@ static HAL_StatusTypeDef Servo1_MoveSmooth(uint16_t target_us)
     HAL_StatusTypeDef status;
 
     vTaskDelayUntil(&last_update, pdMS_TO_TICKS(SERVO1_UPDATE_MS));
+    if (servo1_hold) { return HAL_ERROR; }
     now = xTaskGetTickCount();
     /* After a scheduling overrun, skip missed samples instead of busy-catching up. */
     if ((TickType_t)(now - last_update) >= pdMS_TO_TICKS(SERVO1_UPDATE_MS))
@@ -96,10 +100,18 @@ static HAL_StatusTypeDef Servo1_MoveSmooth(uint16_t target_us)
     }
     offset = (uint16_t)(travelled + 0.5f);
     pulse = (uint16_t)((delta > 0) ? (start_us + offset) : (start_us - offset));
-    status = Servo1_SetPulseUs(pulse);
+    taskENTER_CRITICAL();
+    status = servo1_hold ? HAL_ERROR : Servo1_SetPulseUs(pulse);
+    taskEXIT_CRITICAL();
     if (status != HAL_OK) { return status; }
   }
-  return Servo1_SetPulseUs(target_us);
+  {
+    HAL_StatusTypeDef status;
+    taskENTER_CRITICAL();
+    status = servo1_hold ? HAL_ERROR : Servo1_SetPulseUs(target_us);
+    taskEXIT_CRITICAL();
+    return status;
+  }
 }
 
 static void StartServo1Task(void *argument)
@@ -113,11 +125,13 @@ static void StartServo1Task(void *argument)
   for (;;)
   {
     (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    if (Servo1_MoveSmooth(servo1_target_us) == HAL_OK)
+    HAL_StatusTypeDef status = Servo1_MoveSmooth(servo1_target_us);
+    if (status == HAL_OK)
     {
       vTaskDelay(pdMS_TO_TICKS(SERVO1_SETTLE_MS));
     }
     taskENTER_CRITICAL();
+    servo1_last_ok = ((status == HAL_OK) && !servo1_hold) ? 1U : 0U;
     servo1_busy = 0U;
     taskEXIT_CRITICAL();
   }
@@ -131,6 +145,8 @@ static void Servo1_RequestPosition(uint16_t target_us)
     taskEXIT_CRITICAL();
     return;
   }
+  servo1_hold = 0U;
+  servo1_last_ok = 0U;
   servo1_target_us = target_us;
   servo1_busy = 1U;
   taskEXIT_CRITICAL();
@@ -155,6 +171,18 @@ void Servo1_RequestLeft40(void)
 void Servo1_RequestLeft90(void)
 {
   Servo1_RequestPosition(SERVO1_LEFT_90_US);
+}
+
+void Servo1_RequestHold(void)
+{
+  taskENTER_CRITICAL();
+  if (servo1_busy) { servo1_hold = 1U; }
+  taskEXIT_CRITICAL();
+}
+
+uint8_t Servo1_LastMoveOK(void)
+{
+  return servo1_last_ok;
 }
 
 uint8_t Servo1_IsBusy(void)

@@ -26,7 +26,9 @@ typedef struct
   uint8_t mode;
 } MoveRecord_t;
 
-static MoveRecord_t moves[64];
+static MoveRecord_t moves[128];
+static unsigned is_jog, fine_moves;
+static float displayed;
 static uint8_t teaching, freeze, fail_read, fail_stop;
 static volatile uint8_t press_stop;
 static unsigned encoder_reads, stopped_samples;
@@ -128,15 +130,26 @@ HAL_StatusTypeDef Motor_UART_MovePulses(MotorId_t motor, uint8_t direction,
 {
   assert(motor >= MOTOR_ID_5 && motor <= MOTOR_ID_7);
   assert(speed_rpm > 0U && acceleration > 0U && mode == 1U && sync == 0U);
+  if (is_jog && speed_rpm==30U)
+  {
+    assert(motor==MOTOR_ID_6 && direction==0);
+    encoder=target_count=((int64_t)pulses*65536+1600)/3200;
+    return HAL_OK;
+  }
   if (teaching)
   {
-    assert(motor == MOTOR_ID_6 && direction == 0U && speed_rpm == 4U);
-    assert(!press_stop && !lift_stops && pulses <= 6044U);
+    assert(motor == MOTOR_ID_6 && direction == 0U);
+    if (is_jog && encoder>=113597) {
+      assert(speed_rpm==1U);
+      assert(pulses <= (uint32_t)(encoder * 3200 / 65536) + 37U);
+      fine_moves++;
+    } else assert(speed_rpm == 4U);
+    assert(!press_stop && !lift_stops && pulses <= (is_jog ? 8200U : 6044U));
     assert(pulses <= (uint32_t)(encoder * 3200 / 65536) + 145U);
     target_count = ((int64_t)pulses * 65536 + 1600) / 3200;
     assert(target_count > encoder);
   }
-  assert(move_calls < 64U);
+  assert(move_calls < 128U);
   moves[move_calls++] = (MoveRecord_t){motor, direction, pulses, mode};
   return HAL_OK;
 }
@@ -165,15 +178,60 @@ static void InitTeach(MechController_t *c, int64_t start)
   ResetMocks();
   Mech_Init(c);
   c->homed = 1;
-  c->current.ext_mm = 8.0f;
+  c->current.ext_mm = is_jog ? 0.0f : 8.0f;
+  c->lidar_retracted=1;
   c->current.lift_mm = 90.0f - (float)start * 45.0f / 65536.0f;
-  c->last_pulses[2] = 640;
+  c->last_pulses[2] = is_jog ? 0 : 640;
   c->last_pulses[1] = (uint32_t)(start * 3200 / 65536);
   teaching = 1;
   press_stop = freeze = fail_read = fail_stop = 0;
   encoder = target_count = start;
   encoder_reads = stopped_samples = lift_stops = 0;
   stop_at = 0;
+}
+
+static void Readout(float mm) { displayed = mm; }
+
+static void TestJog(MechController_t *c)
+{
+  float delta=-1.0f;
+  is_jog=1;
+  InitTeach(c,0);
+  stop_at=123590;
+  assert(Mech_JogLiftDown(c,&press_stop,&delta,Readout)==MECH_OK);
+  assert(fine_moves>0 && displayed>84.8f && displayed<85.1f);
+  assert(fabsf(c->current.lift_mm+displayed-90)<0.001f && c->homed);
+  float first=displayed;
+  press_stop=0;lift_stops=0;stop_at=127000;
+  assert(Mech_JogLiftDown(c,&press_stop,&delta,Readout)==MECH_OK);
+  assert(displayed>87 && displayed<87.5f && fabsf(first+delta-displayed)<0.005f);
+  assert(lift_stops==1 && c->homed);
+  press_stop=0;lift_stops=0;stop_at=148000;
+  assert(Mech_JogLiftDown(c,&press_stop,&delta,Readout)==MECH_OK);
+  assert(displayed>101.6f && displayed<102.0f && c->homed && lift_stops==1);
+  assert(c->current.lift_mm<0.0f && c->config.lift_min_mm==5.0f);
+  printf("M6 supervised release/resume to %.3f mm passed\n",displayed);
+  assert(Mech_RoughVertical(c,displayed+1.0f,displayed)==MECH_ERR_INVALID_ARG);
+  c->current.pan_deg=45.0f;
+  assert(Mech_RoughVertical(c,0,displayed)==MECH_ERR_OUT_OF_RANGE);
+  c->current.pan_deg=0;
+  assert(Mech_RoughVertical(c,0,displayed)==MECH_OK && c->current.lift_mm==90.0f);
+  assert(c->config.speed_rpm[1]==MECH_DEFAULT_LIFT_SPEED_RPM);
+  assert(Mech_RoughVertical(c,displayed,displayed)==MECH_OK && c->current.lift_mm<0.0f);
+  assert(Mech_RoughVertical(c,0,displayed)==MECH_OK && c->current.lift_mm==90.0f);
+  InitTeach(c,0);press_stop=1;
+  assert(Mech_JogLiftDown(c,&press_stop,&delta,Readout)==MECH_ERR_DROP_CANCELLED && !move_calls);
+  InitTeach(c,0);abort_on_poll=6;
+  assert(Mech_JogLiftDown(c,&press_stop,&delta,Readout)==MECH_ERR_ABORTED && !c->homed);
+  InitTeach(c,0);fail_read=1;
+  assert(Mech_JogLiftDown(c,&press_stop,&delta,Readout)==MECH_ERR_UART && !c->homed);
+  InitTeach(c,0);fake_status_flags[1]=Y42_STATUS_STALLED;
+  assert(Mech_JogLiftDown(c,&press_stop,&delta,Readout)==MECH_ERR_MOTOR_STALL && !c->homed);
+  InitTeach(c,0);freeze=1;
+  assert(Mech_JogLiftDown(c,&press_stop,&delta,Readout)==MECH_ERR_TIMEOUT && !c->homed);
+  InitTeach(c,0);encoder=131400;c->config.lift_min_mm=0;
+  assert(Mech_JogLiftDown(c,&press_stop,&delta,Readout)==MECH_ERR_OUT_OF_RANGE && !c->homed);
+  is_jog=teaching=0;
 }
 
 static void TestTeach(MechController_t *c)
@@ -225,6 +283,7 @@ static void TestTeach(MechController_t *c)
   assert(Mech_TeachLiftDrop(c,&press_stop,&drop)!=MECH_OK);
   assert(!move_calls && !c->homed && drop==-1.0f);
   teaching=0;
+  TestJog(c);
   puts("M6 slow descent: measured drop, hold, soft limit, abort, stall and UART errors passed");
 }
 

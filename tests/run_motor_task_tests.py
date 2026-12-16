@@ -17,7 +17,7 @@ constants = source[
     )
 ]
 key_task = source[source.index("void StartKeyTask(void *argument)"):]
-mech_state = source[source.index("static TaskHandle_t mech_task_handle;"):source.index("static TaskHandle_t chassis_task_handle;")]
+mech_state = source[source.index("static MatchCalibration_t match_cal"):source.index("static TaskHandle_t chassis_task_handle;")]
 start = source.index("static void ReportMechResult(")
 tasks = source[start : source.index("static void DrawWt61Data", start)]
 
@@ -27,6 +27,7 @@ harness_code = (
 #include "chassis_control.h"
 #include "mech_control.h"
 #include "vision_uart.h"
+#include "match_flow.h"
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -70,6 +71,7 @@ static float expected_height = 11.57f;
 static TaskHandle_t chassis_task_handle = (void *)2;
 static ChassisController_t g_chassis;
 static volatile uint8_t chassis_busy;
+static volatile uint8_t chassis_owns_arm;
 static volatile uint8_t chassis_start_pending;
 static volatile uint8_t chassis_stop_requested;
 static volatile uint8_t chassis_estop_pending;
@@ -80,6 +82,9 @@ static char chassis_status_line[24];
 static jmp_buf finished;
 static unsigned top_waits, servo_polls, chassis_stops, mech_estops, zeroes, pan_saves;
 static unsigned linear_moves, yaw_turns, heading_captures;
+static unsigned map_zone, map_leg, map_stations, map_stop_at_pause;
+static int map_x, map_y;
+static unsigned map_stop_on_turn_leg;
 static unsigned drive_enables, align_twists, align_cmd_03, align_cmd_07, align_cmd_14, align_cmd_01;
 static unsigned align_step;
 static uint8_t align_mode;
@@ -110,6 +115,7 @@ static void RequestRunOrStopChassis(void);
 uint32_t HAL_GetTick(void) { return now_ms; }
 HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *u, uint8_t *p, uint16_t n, uint32_t timeout)
 {
+  assert(!map_zone); /* No vision commands, even IDLE, during a map trial. */
   assert(u == &uart && timeout > 0 && n == 3 && p[0] == 0xAA && p[2] == 0xBB);
   if (p[1] == 0x01) { pending_reply = 0; align_cmd_01++; return HAL_OK; }
   if (p[1] == 0x03) { assert(claw_open == 1 && servo_polls == 0); align_cmd_03++; return HAL_OK; }
@@ -160,6 +166,24 @@ static unsigned ulTaskNotifyTake(unsigned clear, uint32_t timeout)
   assert(clear == pdTRUE);
   if (timeout == portMAX_DELAY) {
     if (top_waits++ != 0U) { longjmp(finished, 1); }
+  } else if (map_zone) {
+    if (timeout == MAP_STATION_PAUSE_MS) {
+      static const char *const stations[] = {"QR","RAW","ROUGH","STORE","RAW","ROUGH","STORE"};
+      static const int x[] = {2100,1200,1200,350,1200,1200,350};
+      static const int y[] = {1200,380,2050,1200,380,2050,1200};
+      assert(map_stations < 7U && strstr(chassis_status_line, stations[map_stations]));
+      assert(map_x == x[map_stations] && map_y == y[map_stations]);
+      /* Absolute directions in the drawing, measured CCW from map-down.
+       * A right-facing gripper points UP at raw, DOWN at rough, LEFT at store. */
+      const float start = map_zone == 1U ? 0.0f : 180.0f;
+      const float heading[] = {start, -90, 90, 0, -90, 90, 0};
+      assert(fabsf(Chassis_WrapDeg180(start + g_chassis.last_yaw_rel_deg -
+                                      heading[map_stations])) < 0.01f);
+      map_stations++;
+      if (map_stop_at_pause) { KeyPress(map_stop_at_pause, 10); }
+    } else {
+      assert(timeout == CHASSIS_SQR_PAUSE_MS);
+    }
   } else if (align_mode != 0U && align_cmd_03 == 0U) {
     now_ms += timeout;
     align_step++;
@@ -241,6 +265,8 @@ static void vTaskDelay(uint32_t ticks)
 static void SetMechStatus(const char *t) { snprintf(mech_status_line, 24, "%s", t); }
 static void SetChassisStatus(const char *t) { snprintf(chassis_status_line, 24, "%s", t); }
 
+void Servo1_RequestHold(void) { servo_polls=0U; }
+uint8_t Servo1_LastMoveOK(void) { return 1U; }
 uint8_t Servo1_IsBusy(void) { return servo_polls > 0U ? 1U : 0U; }
 void Servo1_RequestCenter0(void) { claw_open = 2; servo_polls = 1U; Push('Z'); }
 void Servo1_RequestLeft40(void) { claw_open = 3; servo_polls = 1U; Push('D'); }
@@ -254,6 +280,14 @@ MechStatus_t Mech_SavePanZeroOrigin(MechController_t *c)
 { pan_saves++; c->homed = 1U; c->current = (MechPose_t){0.0f, 90.0f, 0.0f}; return MECH_OK; }
 MechStatus_t Mech_HomePanAndZeroAll(MechController_t *c, uint32_t ms)
 { assert(ms == 5000U); zeroes++; c->abort_requested = 0U; c->homed = 1U; c->current = (MechPose_t){0.0f, 90.0f, 0.0f}; return MECH_OK; }
+MechStatus_t Mech_RoughVertical(MechController_t *c, float target, float measured)
+{
+  (void)c; (void)target; (void)measured; assert(0); return MECH_ERR_ABORTED;
+}
+MechStatus_t Mech_JogLiftDown(MechController_t *c,const volatile uint8_t *stop,float *drop,MechDropReport_t report)
+{
+  (void)c; (void)stop; (void)drop; (void)report; assert(0); return MECH_ERR_ABORTED;
+}
 MechStatus_t Mech_TeachLiftDrop(MechController_t *c, const volatile uint8_t *stop, float *drop)
 {
   assert(c->homed && !*stop && trace_len == 0 && mech_busy);
@@ -322,7 +356,13 @@ float Chassis_WrapDeg180(float angle_deg)
   return angle_deg;
 }
 ChassisStatus_t Chassis_CaptureHeadingZero(ChassisController_t *c)
-{ heading_captures++; c->heading_zero_valid = 1U; c->last_yaw_rel_deg = 0.0f; return CHASSIS_OK; }
+{
+  heading_captures++;
+  c->abort_requested = 0U; /* same reset as Chassis_CaptureHeadingZero */
+  c->heading_zero_valid = 1U;
+  c->last_yaw_rel_deg = 0.0f;
+  return CHASSIS_OK;
+}
 ChassisStatus_t Chassis_UpdateImu(ChassisController_t *c) { (void)c; return CHASSIS_OK; }
 ChassisStatus_t Chassis_MoveLinear(ChassisController_t *c, float dx, float dy, float yaw, uint32_t ms)
 {
@@ -335,10 +375,43 @@ ChassisStatus_t Chassis_MoveLinear(ChassisController_t *c, float dx, float dy, f
     c->last_yaw_rel_deg = yaw;
     return CHASSIS_OK;
   }
-  assert(c->heading_zero_valid == 1U && yaw == 0.0f && ms == 20000U);
-  (void)dx; (void)dy;
+  assert(c->heading_zero_valid == 1U && ms == 20000U);
+  if (map_zone) {
+    /* Project the commanded body move back onto the field independently. */
+    float rad = (c->last_yaw_rel_deg + (map_zone == 1U ? 0.0f : 180.0f)) *
+                (3.14159265f / 180.0f);
+    assert(!chassis_stop_requested && !chassis_estop_pending);
+    assert(fabsf(Chassis_WrapDeg180(yaw - c->last_yaw_rel_deg)) < 0.01f);
+    int next_x = map_x + (int)lroundf((dx * sinf(rad) + dy * cosf(rad)) * 1000.0f);
+    int next_y = map_y + (int)lroundf((dx * cosf(rad) - dy * sinf(rad)) * 1000.0f);
+    if (map_leg == 4U || map_leg == 10U) {
+      /* One uninterrupted forward move through the crossing, in both batches. */
+      assert(map_x == 1200 && map_y == 380 && next_x == 1200 && next_y == 2000);
+      assert(fabsf(dx - 1.620f) < 0.0001f && dy == 0.0f);
+    } else if (map_leg == 5U || map_leg == 11U) {
+      assert(dx == 0.0f && fabsf(dy + 0.050f) < 0.0001f);
+    } else if (map_leg == 14U) {
+      assert(map_x == 350 && map_y == 1200 && next_x == 2100 && next_y == 1200);
+    }
+    /* Sweep a folded 300 mm square, including the diagonal entry/exit. */
+    int left = (map_x < next_x ? map_x : next_x) - 150;
+    int right = (map_x > next_x ? map_x : next_x) + 150;
+    int top = (map_y < next_y ? map_y : next_y) - 150;
+    int bottom = (map_y > next_y ? map_y : next_y) + 150;
+    assert(left >= 0 && right <= 2400 && top >= 0 && bottom <= 2400);
+    assert(right <= 550 || (left >= 1000 && right <= 1400) || left >= 1850 ||
+           bottom <= 550 || (top >= 1000 && bottom <= 1400) || top >= 1850);
+    assert(left >= 150 || bottom <= 910 || top >= 1490); /* storage */
+    assert(bottom <= 2250 || right <= 910 || left >= 1490); /* rough */
+    assert(top >= 85 || right <= 950 || left >= 1450); /* turntable */
+    map_x = next_x;
+    map_y = next_y;
+    map_leg++;
+  } else {
+    assert(yaw == 0.0f);
+    c->last_yaw_rel_deg = 0.1f;
+  }
   linear_moves++;
-  c->last_yaw_rel_deg = 0.1f;
   return CHASSIS_OK;
 }
 ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *c, float yaw, uint32_t ms)
@@ -347,6 +420,28 @@ ChassisStatus_t Chassis_TurnToYaw(ChassisController_t *c, float yaw, uint32_t ms
     assert(c->heading_zero_valid == 1U && ms == 8000U && full_flow_turns < 2U);
     full_flow_yaws[full_flow_turns++] = yaw;
     yaw_turns++;
+    c->last_yaw_rel_deg = yaw;
+    return CHASSIS_OK;
+  }
+  if (map_zone) {
+    assert(c->heading_zero_valid && ms == 8000U && strstr(chassis_status_line, "TURN"));
+    assert(!chassis_stop_requested && !chassis_estop_pending);
+    const float angle = fabsf(Chassis_WrapDeg180(yaw - c->last_yaw_rel_deg));
+    if (map_leg == 4U || map_leg == 10U) {
+      assert(map_x == 1200 && map_y == 380);  /* turn on arrival and departure */
+    } else if (map_leg == 5U || map_leg == 11U) {
+      assert(map_x == 1200 && map_y == 2000);
+    } else if (map_leg == 7U || map_leg == 13U) {
+      assert(map_x == 350 && map_y == 2050);
+    } else {
+      assert(map_zone == 2U && map_leg == 15U && map_x == 2100 && map_y == 1200);
+    }
+    assert(angle == (map_leg == 15U ? 180.0f : 90.0f));
+    yaw_turns++;
+    if (map_stop_on_turn_leg && map_stop_on_turn_leg == map_leg) {
+      KeyPress(4U, 10);
+      return CHASSIS_ERR_ABORTED;
+    }
     c->last_yaw_rel_deg = yaw;
     return CHASSIS_OK;
   }
@@ -432,7 +527,7 @@ int main(void)
   assert(claw_open == 0 && g_mech.current.lift_mm == 90.0f && g_mech.current.ext_mm == 0.0f);
   assert(strcmp(mech_status_line, "ARM: LIFTED 90mm") == 0);
 
-  /* Preset 2/7: Strafe left 1.50 m with Yaw lock */
+  /* Preset 2/9: Strafe left 1.50 m with Yaw lock */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 1U);
   RequestRunOrStopChassis();
@@ -440,17 +535,17 @@ int main(void)
   assert(!mech_busy);
   RunChassisOnce();
   assert(linear_moves == 1U && heading_captures == 1U);
-  assert(strcmp(chassis_status_line, "2/7 OK Y:+0.1d") == 0);
+  assert(strcmp(chassis_status_line, "2/17 OK Y:+0.1d") == 0);
 
-  /* Preset 3/7: Turn +90 deg */
+  /* Preset 3/9: Turn +90 deg */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 2U);
   RequestRunOrStopChassis();
   RunChassisOnce();
   assert(yaw_turns == 1U && heading_captures == 2U);
-  assert(strcmp(chassis_status_line, "3/7 OK Y:+90.0d") == 0);
+  assert(strcmp(chassis_status_line, "3/17 Y:+90.0d") == 0);
 
-  /* Preset 4/7: Closed-loop 1.00 m square (4 legs sharing single heading capture) */
+  /* Preset 4/9: Closed-loop 1.00 m square (4 legs sharing single heading capture) */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 3U);
   RequestRunOrStopChassis();
@@ -458,10 +553,10 @@ int main(void)
   assert(linear_moves == 5U && heading_captures == 3U);
   assert(strcmp(chassis_status_line, "SQR OK Y:+0.1d") == 0);
 
-  /* Preset 5/7: Material-center visual alignment (opens claw -90 first, signs, stale brake, settle) */
+  /* Preset 5/9: Material-center visual alignment (opens claw -90 first, signs, stale brake, settle) */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 4U);
-  assert(strcmp(chassis_status_line, "5/7 MAT ALIGN") == 0);
+  assert(strcmp(chassis_status_line, "5/17 MAT ALIGN") == 0);
   claw_open = 2;
   trace_len = 0U;
   mech_trace[0] = '\0';
@@ -477,10 +572,10 @@ int main(void)
   assert(align_cmd_07 == 1U && align_cmd_14 == 1U && align_cmd_01 == 1U);
   assert(align_twists >= 3U && strcmp(chassis_status_line, "MAT ALIGN DONE!") == 0);
 
-  /* Preset 6/7: Ring_2 + black-line visual alignment (opens claw -90, sends 0x03+0x14, levels, aligns red, sends 0x01) */
+  /* Preset 6/9: Ring_2 + black-line visual alignment (opens claw -90, sends 0x03+0x14, levels, aligns red, sends 0x01) */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 5U);
-  assert(strcmp(chassis_status_line, "6/7 RING ALIGN") == 0);
+  assert(strcmp(chassis_status_line, "6/17 RING ALIGN") == 0);
   claw_open = 2;
   trace_len = 0U;
   mech_trace[0] = '\0';
@@ -496,10 +591,10 @@ int main(void)
   assert(align_cmd_03 == 1U && align_cmd_14 == 1U && align_cmd_01 == 1U);
   assert(strcmp(chassis_status_line, "RING ALIGN DONE!") == 0);
 
-  /* Preset 7/7: Full autonomous flow */
+  /* Preset 7/9: Full autonomous flow */
   SelectNextChassisPreset();
   assert(chassis_preset_index == 6U);
-  assert(strcmp(chassis_status_line, "7/7 FULL FLOW") == 0);
+  assert(strcmp(chassis_status_line, "7/17 FULL FLOW") == 0);
   /* Refuses cleanly if arm is not homed. */
   g_mech.homed = 0U;
   RequestRunOrStopChassis();
@@ -566,36 +661,92 @@ int main(void)
   assert(!queries && strcmp(mech_trace, "O") == 0 && !g_mech.homed && !mech_busy);
   assert(mech_estops == 3 && chassis_stops == 3);
   puts("K1 vision: open before query, opening timeout, stale, invalid, TX error, empty retry, duplicate, K4 and chassis interlock passed");
+
+  /* Both zones: turn the right-hand gripper toward every station without vision or homing. */
+  assert(g_mech.homed == 0U);
+  for (map_zone = 1U; map_zone <= 2U; map_zone++) {
+    unsigned captures = heading_captures, turns = yaw_turns;
+    map_leg = map_stations = trace_len = 0U;
+    map_x = 2250;
+    map_y = map_zone == 1U ? 150 : 2250;
+    KeyPress(2U, 10);
+    assert(strcmp(chassis_status_line, map_zone == 1U ? "8/17 MAP Z1 DOWN" : "9/17 MAP Z2 UP") == 0);
+    KeyPress(4U, 10);
+    RunChassisOnce();
+    assert(map_stations == 7U && map_leg == 17U && heading_captures == captures + 1U);
+    assert(map_x == 2250 && map_y == (map_zone == 1U ? 150 : 2250));
+    assert(!trace_len && !mech_busy && !chassis_busy);
+    assert(yaw_turns - turns == (map_zone == 1U ? 8U : 9U));
+    assert(g_chassis.last_yaw_rel_deg == 0.0f);
+    assert(strcmp(chassis_status_line, map_zone == 1U ? "Z1 HOME OK" : "Z2 HOME OK") == 0);
+  }
+  map_zone = 2U;
+  /* K3 during the turn at RAW, the turn before ROUGH or Z2's return U-turn. */
+  for (unsigned i = 0U; i < 3U; ++i) {
+    static const unsigned legs[] = {4U, 5U, 15U};
+    static const unsigned stops[] = {1U, 2U, 7U};
+    map_stop_on_turn_leg = legs[i];
+    map_x = map_y = 2250;
+    map_leg = map_stations = chassis_stops = 0U;
+    KeyPress(4U, 10);
+    RunChassisOnce();
+    assert(map_leg == legs[i] && map_stations == stops[i] && chassis_stops == 1U);
+    assert(!chassis_busy && strcmp(chassis_status_line, "CAR: STOPPED") == 0);
+  }
+  map_stop_on_turn_leg = 0U;
+  for (map_stop_at_pause = 4U; map_stop_at_pause <= 8U; map_stop_at_pause *= 2U) {
+    map_x = map_y = 2250;
+    map_leg = map_stations = chassis_stops = 0U;
+    KeyPress(4U, 10);
+    RunChassisOnce();
+    assert(map_leg == 2U && map_stations == 1U && !chassis_busy && chassis_stops == 1U);
+    assert(strcmp(chassis_status_line, "CAR: STOPPED") == 0);
+  }
+  map_zone = 0U;
+  RunMechOnce(); /* consume the K4 arm stop */
+  assert(mech_estops == 4U && !mech_busy);
+  for (unsigned i = 9; i < CHASSIS_PRESET_COUNT; i++) {
+    KeyPress(2U, 10);
+    assert(chassis_preset_index == i);
+  }
+  KeyPress(2U, 10);
+  assert(chassis_preset_index == 0U && strcmp(chassis_status_line, CHASSIS_INIT_PROMPT) == 0);
+  puts("Map Z1/Z2: station turns, straight crossing, 50 mm approach, right-facing stops, return, no vision/arm, K3/K4 passed");
   return 0;
 }
 '''
 )
 
-with tempfile.TemporaryDirectory(prefix="motor-task-tests-") as output_dir:
-    out = Path(output_dir)
-    for name, content in stubs.items():
-        (out / name).write_text(content, encoding="utf-8")
-    src = out / "motor_task_test.c"
-    src.write_text(harness_code, encoding="utf-8")
-    binary = out / ("motor_task_test.exe" if os.name == "nt" else "motor_task_test")
-    subprocess.run(
-        [
-            compiler,
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-include", str(out / "main.h"),
-            "-I" + str(out),
-            "-I" + str(root / "Core/Inc"),
-            str(root / "Core/Src/vision_uart.c"),
-            str(root / "Core/Src/chassis_kinematics.c"),
-            str(src),
-            "-lm",
-            "-o",
-            str(binary),
-        ],
-        check=True,
-        cwd=root,
-    )
-    raise SystemExit(subprocess.call([str(binary)], cwd=root))
+def run_harness(harness_code):
+    with tempfile.TemporaryDirectory(prefix="motor-task-tests-") as output_dir:
+        out = Path(output_dir)
+        for name, content in stubs.items():
+            (out / name).write_text(content, encoding="utf-8")
+        src = out / "motor_task_test.c"
+        src.write_text(harness_code, encoding="utf-8")
+        binary = out / ("motor_task_test.exe" if os.name == "nt" else "motor_task_test")
+        subprocess.run(
+            [
+                compiler,
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-include", str(out / "main.h"),
+                "-I" + str(out),
+                "-I" + str(root / "Core/Inc"),
+                str(root / "Core/Src/vision_uart.c"),
+                str(root / "Core/Src/match_flow.c"),
+                str(root / "Core/Src/chassis_kinematics.c"),
+                str(src),
+                "-lm",
+                "-o",
+                str(binary),
+            ],
+            check=True,
+            cwd=root,
+        )
+        raise SystemExit(subprocess.call([str(binary)], cwd=root))
+
+if __name__ == "__main__":
+    run_harness(harness_code)

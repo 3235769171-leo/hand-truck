@@ -663,7 +663,7 @@ MechStatus_t Mech_MoveToSafe(MechController_t *ctrl, const MechPose_t *target,
 #define TEACH_STEP_TIMEOUT_MS  2000U
 #define TEACH_COUNTS_PER_REV   65536.0f
 
-static MechStatus_t Mech_ReadLiftTravel(MechController_t *ctrl, float *travel)
+static MechStatus_t Mech_ReadLiftTravel(MechController_t *ctrl, float *travel, uint8_t manual)
 {
   uint8_t status;
   int64_t counts;
@@ -684,21 +684,23 @@ static MechStatus_t Mech_ReadLiftTravel(MechController_t *ctrl, float *travel)
 
   /* M6 was zeroed at the top. The encoder polarity depends on motor setup. */
   *travel = fabsf((float)counts) * ctrl->config.lift_mm_per_rev / TEACH_COUNTS_PER_REV;
-  if (*travel > ctrl->config.lift_max_mm - ctrl->config.lift_min_mm + MECH_POS_EPSILON)
+  if (!isfinite(*travel) || (!manual && *travel > ctrl->config.lift_max_mm - ctrl->config.lift_min_mm + MECH_POS_EPSILON))
   {
     return MECH_ERR_OUT_OF_RANGE;
   }
   return MECH_OK;
 }
 
-MechStatus_t Mech_TeachLiftDrop(MechController_t *ctrl,
-                                const volatile uint8_t *stop_requested,
-                                float *drop_mm)
+static MechStatus_t TeachLiftDrop(MechController_t *ctrl,
+                                  const volatile uint8_t *stop_requested,
+                                  float *drop_mm, MechDropReport_t report)
 {
   MechPose_t target;
   MechStep_t step;
   MechStatus_t status;
   float start, travel, previous, limit, goal;
+  const uint8_t manual = report != NULL;
+  uint8_t feedback_div = 0U;
   uint32_t waited = 0U;
   uint8_t stable = 0U;
 
@@ -708,6 +710,13 @@ MechStatus_t Mech_TeachLiftDrop(MechController_t *ctrl,
     return MECH_ERR_INVALID_ARG;
   }
   if (!ctrl->homed) { return MECH_ERR_NOT_HOMED; }
+  if (manual && (!ctrl->lidar_retracted || !isfinite(ctrl->current.pan_deg) ||
+                 !isfinite(ctrl->current.ext_mm) || !isfinite(ctrl->current.lift_mm) ||
+                 fabsf(ctrl->current.pan_deg) > MECH_POS_EPSILON ||
+                 fabsf(ctrl->current.ext_mm) > MECH_POS_EPSILON))
+  {
+    return MECH_ERR_OUT_OF_RANGE;
+  }
   target = ctrl->current;
   target.lift_mm = ctrl->config.lift_min_mm;
   status = Mech_PoseToStep(&ctrl->config, &target, &step);
@@ -717,7 +726,7 @@ MechStatus_t Mech_TeachLiftDrop(MechController_t *ctrl,
   if (*stop_requested) { return MECH_ERR_DROP_CANCELLED; }
 
   limit = ctrl->config.lift_max_mm - ctrl->config.lift_min_mm;
-  status = Mech_ReadLiftTravel(ctrl, &start);
+  status = Mech_ReadLiftTravel(ctrl, &start, manual);
   if (status != MECH_OK) { goto fault; }
   if (fabsf(ctrl->config.lift_max_mm - ctrl->current.lift_mm - start) > 0.5f)
   {
@@ -725,21 +734,38 @@ MechStatus_t Mech_TeachLiftDrop(MechController_t *ctrl,
     goto fault;
   }
 
+  /* Hold-to-run is supervised by the local key, with one short absolute
+   * command outstanding. A release never starts another segment. */
   travel = goal = start;
-  while (travel < limit - MECH_POS_EPSILON)
+  while (manual || travel < limit - MECH_POS_EPSILON)
   {
     if (ctrl->abort_requested) { goto aborted; }
     if (*stop_requested) { break; }
-    if (travel >= goal - MECH_POS_EPSILON && goal < limit)
+    if (travel >= goal - MECH_POS_EPSILON && (manual || goal < limit))
     {
-      goal = travel + TEACH_STEP_MM;
-      if (goal > limit) { goal = limit; }
-      target.lift_mm = ctrl->config.lift_max_mm - goal;
-      status = Mech_PoseToStep(&ctrl->config, &target, &step);
-      if (status != MECH_OK) { goto fault; }
+      const uint8_t fine = manual && travel >= 78.0f;
+      goal = travel + (fine ? 0.50f : TEACH_STEP_MM);
+      if (manual)
+      {
+        const float pulses = goal * ctrl->config.pulses_per_rev / ctrl->config.lift_mm_per_rev;
+        if (!isfinite(pulses) || pulses >= 4294967296.0f || goal <= travel)
+        {
+          status = MECH_ERR_OUT_OF_RANGE;
+          goto fault;
+        }
+        step.pulses[1] = (uint32_t)(pulses + 0.5f);
+        step.dir[1] = 0U;
+      }
+      else
+      {
+        if (goal > limit) { goal = limit; }
+        target.lift_mm = ctrl->config.lift_max_mm - goal;
+        status = Mech_PoseToStep(&ctrl->config, &target, &step);
+        if (status != MECH_OK) { goto fault; }
+      }
       if (ctrl->abort_requested) { goto aborted; }
       if (*stop_requested) { break; }
-      if (Motor_UART_MovePulses(MOTOR_ID_6, step.dir[1], TEACH_SPEED_RPM,
+      if (Motor_UART_MovePulses(MOTOR_ID_6, step.dir[1], fine ? 1U : TEACH_SPEED_RPM,
                                 ctrl->config.accel[1], step.pulses[1],
                                 MECH_EMM_MODE_ABSOLUTE, 0U) != HAL_OK)
       {
@@ -752,12 +778,17 @@ MechStatus_t Mech_TeachLiftDrop(MechController_t *ctrl,
     waited += MECH_POLL_INTERVAL_MS;
     if (ctrl->abort_requested) { goto aborted; }
     if (*stop_requested) { break; }
-    status = Mech_ReadLiftTravel(ctrl, &travel);
+    status = Mech_ReadLiftTravel(ctrl, &travel, manual);
     if (status != MECH_OK) { goto fault; }
     if (travel < start - MECH_POS_EPSILON || travel > goal + 0.25f)
     {
       status = MECH_ERR_OUT_OF_RANGE;
       goto fault;
+    }
+    if (report != NULL && ++feedback_div >= 4U)
+    {
+      feedback_div = 0U;
+      report(travel);
     }
     if (waited >= TEACH_STEP_TIMEOUT_MS)
     {
@@ -777,7 +808,7 @@ MechStatus_t Mech_TeachLiftDrop(MechController_t *ctrl,
   {
     vTaskDelay(pdMS_TO_TICKS(MECH_POLL_INTERVAL_MS));
     if (ctrl->abort_requested) { goto aborted; }
-    status = Mech_ReadLiftTravel(ctrl, &travel);
+    status = Mech_ReadLiftTravel(ctrl, &travel, manual);
     if (status != MECH_OK) { goto fault; }
     if (travel < start - MECH_POS_EPSILON || travel > goal + 0.25f)
     {
@@ -794,6 +825,19 @@ MechStatus_t Mech_TeachLiftDrop(MechController_t *ctrl,
     goto fault;
   }
   if (ctrl->abort_requested) { goto aborted; }
+  if (manual)
+  {
+    /* A negative legacy coordinate here is a measured distance past 90 mm,
+     * never an instruction to the general pose planner. */
+    ctrl->current.lift_mm = ctrl->config.lift_max_mm - travel;
+    ctrl->last_pulses[1] = (uint32_t)(travel * ctrl->config.pulses_per_rev /
+                                     ctrl->config.lift_mm_per_rev + 0.5f);
+    ctrl->last_dir[1] = 0U;
+    ctrl->fault_motor = 0U;
+    report(travel);
+    *drop_mm = travel - start;
+    return MECH_OK;
+  }
   if (travel > limit) { travel = limit; }
   target.lift_mm = ctrl->config.lift_max_mm - travel;
   status = Mech_PoseToStep(&ctrl->config, &target, &step);
@@ -813,4 +857,67 @@ fault:
   ctrl->fault_motor = (uint8_t)MOTOR_ID_6;
   (void)Mech_EmergencyStop(ctrl);
   return status;
+}
+
+MechStatus_t Mech_TeachLiftDrop(MechController_t *ctrl,
+                                const volatile uint8_t *stop_requested,
+                                float *drop_mm)
+{
+  return TeachLiftDrop(ctrl, stop_requested, drop_mm, NULL);
+}
+
+MechStatus_t Mech_JogLiftDown(MechController_t *ctrl,
+                              const volatile uint8_t *stop_requested,
+                              float *drop_mm, MechDropReport_t report)
+{
+  if (report == NULL) { return MECH_ERR_INVALID_ARG; }
+  return TeachLiftDrop(ctrl, stop_requested, drop_mm, report);
+}
+
+/* Only M6 may move. Requested travel is either the confirmed rough pickup
+ * measurement or zero (return). Never relax the general motion planner. */
+MechStatus_t Mech_RoughVertical(MechController_t *ctrl, float target_mm, float measured_mm)
+{
+  MechStep_t step = {0};
+  MechStatus_t st;
+  float actual;
+  float pulses;
+  uint16_t normal_speed;
+  if (!ctrl || !Mech_IsConfigValid(&ctrl->config) || !isfinite(target_mm) ||
+      !isfinite(measured_mm) || measured_mm < 0.0f || target_mm < 0.0f ||
+      target_mm > measured_mm) { return MECH_ERR_INVALID_ARG; }
+  if (!ctrl->homed) { return MECH_ERR_NOT_HOMED; }
+  if (ctrl->abort_requested) { return MECH_ERR_ABORTED; }
+  if (!ctrl->lidar_retracted || !isfinite(ctrl->current.pan_deg) ||
+      !isfinite(ctrl->current.ext_mm) || !isfinite(ctrl->current.lift_mm) ||
+      fabsf(ctrl->current.pan_deg) > MECH_POS_EPSILON ||
+      fabsf(ctrl->current.ext_mm) > MECH_POS_EPSILON || ctrl->last_pulses[0] ||
+      ctrl->last_pulses[2]) { return MECH_ERR_OUT_OF_RANGE; }
+  st = Mech_ReadLiftTravel(ctrl, &actual, 1U);
+  if (st != MECH_OK) { goto fail; }
+  if (fabsf(actual - (ctrl->config.lift_max_mm - ctrl->current.lift_mm)) > 0.5f ||
+      (target_mm > 0.0f && actual > 0.5f) || actual > measured_mm + 0.5f)
+  {
+    st = MECH_ERR_OUT_OF_RANGE;
+    goto fail;
+  }
+  pulses = target_mm * ctrl->config.pulses_per_rev / ctrl->config.lift_mm_per_rev;
+  if (!isfinite(pulses) || pulses >= 4294967296.0f) { return MECH_ERR_OUT_OF_RANGE; }
+  step.pose = ctrl->current;
+  step.pose.lift_mm = ctrl->config.lift_max_mm - target_mm;
+  step.pulses[1] = (uint32_t)(pulses + 0.5f);
+  normal_speed = ctrl->config.speed_rpm[1];
+  if (normal_speed > 30U) { ctrl->config.speed_rpm[1] = 30U; }
+  st = Mech_ExecuteStep(ctrl, &step, 15000U);
+  ctrl->config.speed_rpm[1] = normal_speed;
+  if (st != MECH_OK) { return st; }
+  if (ctrl->abort_requested) { return MECH_ERR_ABORTED; }
+  st = Mech_ReadLiftTravel(ctrl, &actual, 1U);
+  if (st != MECH_OK) { goto fail; }
+  if (fabsf(actual - target_mm) <= 0.5f) { return MECH_OK; }
+  st = MECH_ERR_OUT_OF_RANGE;
+fail:
+  ctrl->fault_motor = (uint8_t)MOTOR_ID_6;
+  (void)Mech_EmergencyStop(ctrl);
+  return st;
 }

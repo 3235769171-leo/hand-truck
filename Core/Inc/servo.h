@@ -15,5 +15,8 @@ void Servo1_RequestRight12(void);
 void Servo1_RequestLeft40(void);
 void Servo1_RequestLeft90(void);
 uint8_t Servo1_IsBusy(void);
+/* Cancel the ramp, keeping the most recent PWM. No position sensor is implied. */
+void Servo1_RequestHold(void);
+uint8_t Servo1_LastMoveOK(void);
 
 #endif

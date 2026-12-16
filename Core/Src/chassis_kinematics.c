@@ -36,17 +36,11 @@ void ChassisKinematics_GetDefaultConfig(ChassisKinematicsConfig_t *config)
   config->half_width_m = CHASSIS_HALF_W_M;
   config->gear_ratio = CHASSIS_GEAR_RATIO;
   config->max_wheel_rpm = CHASSIS_DEFAULT_MAX_WHEEL_RPM;
-  /*
-   * Hardware-verified on top-view X-type rollers:
-   *   Forward (+x): dir {0, 0, 0, 1}
-   *   Left    (+y): dir {1, 0, 1, 1} (matches README)
-   *   Right   (-y): dir {0, 1, 0, 0} (matches README)
-   *   CCW    (+wz): dir {1, 0, 0, 0} (verified by 3/4 +90 deg turn)
-   */
-  config->forward_dir_bits[0] = 0U; /* M1: FL */
-  config->forward_dir_bits[1] = 0U; /* M2: FR */
-  config->forward_dir_bits[2] = 0U; /* M3: RR */
-  config->forward_dir_bits[3] = 1U; /* M4: RL */
+  /* Emm direction bits in motor address order. See chassis_kinematics.h. */
+  config->forward_dir_bits[0] = 0U; /* M1 */
+  config->forward_dir_bits[1] = 0U; /* M2 */
+  config->forward_dir_bits[2] = 0U; /* M3 */
+  config->forward_dir_bits[3] = 1U; /* M4 */
 }
 
 uint8_t ChassisKinematics_Inverse(const ChassisKinematicsConfig_t *config,
@@ -79,11 +73,12 @@ uint8_t ChassisKinematics_Inverse(const ChassisKinematicsConfig_t *config,
   mps_to_rpm = (60.0f * config->gear_ratio) /
                (CHASSIS_TWO_PI * config->wheel_radius_m);
 
-  /* Top-view X-type mecanum inverse kinematics (ROS2 REP-103, +wz = CCW). */
+  /* M1/M2 are left and M3/M4 are right. Positive yaw drives left
+   * backwards and right forwards, independent of the Emm DIR polarity. */
   wheel_mps[0] = twist->vx_mps - twist->vy_mps - k * twist->wz_radps; /* M1 FL */
-  wheel_mps[1] = twist->vx_mps + twist->vy_mps + k * twist->wz_radps; /* M2 FR */
+  wheel_mps[1] = twist->vx_mps + twist->vy_mps - k * twist->wz_radps; /* M2 RL */
   wheel_mps[2] = twist->vx_mps - twist->vy_mps + k * twist->wz_radps; /* M3 RR */
-  wheel_mps[3] = twist->vx_mps + twist->vy_mps - k * twist->wz_radps; /* M4 RL */
+  wheel_mps[3] = twist->vx_mps + twist->vy_mps + k * twist->wz_radps; /* M4 FR */
 
   for (i = 0U; i < CHASSIS_WHEEL_COUNT; i++)
   {
@@ -162,6 +157,6 @@ uint8_t ChassisKinematics_Forward(const ChassisKinematicsConfig_t *config,
 
   twist->vx_mps = 0.25f * (v[0] + v[1] + v[2] + v[3]);
   twist->vy_mps = 0.25f * (-v[0] + v[1] - v[2] + v[3]);
-  twist->wz_radps = (-v[0] + v[1] + v[2] - v[3]) / (4.0f * k);
+  twist->wz_radps = (-v[0] - v[1] + v[2] + v[3]) / (4.0f * k);
   return 1U;
 }

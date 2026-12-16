@@ -145,9 +145,9 @@ uint8_t Vision_FeedByte(VisionParser_t *parser, uint8_t byte, uint32_t now_ms)
   else if (cmd == VISION_RX_TURNTABLE)
   {
     parser->data.turntable_x =
-        (uint16_t)parser->buf[2] | ((uint16_t)parser->buf[3] << 8);
+        (uint16_t)(parser->buf[2] | ((uint16_t)parser->buf[3] << 8));
     parser->data.turntable_y =
-        (uint16_t)parser->buf[4] | ((uint16_t)parser->buf[5] << 8);
+        (uint16_t)(parser->buf[4] | ((uint16_t)parser->buf[5] << 8));
     parser->data.turntable_updated = 1U;
     parser->data.turntable_updated_ms = now_ms;
   }
@@ -155,9 +155,9 @@ uint8_t Vision_FeedByte(VisionParser_t *parser, uint8_t byte, uint32_t now_ms)
   {
     float yaw = 0.0f;
     parser->data.ring_x =
-        (uint16_t)parser->buf[2] | ((uint16_t)parser->buf[3] << 8);
+        (uint16_t)(parser->buf[2] | ((uint16_t)parser->buf[3] << 8));
     parser->data.ring_y =
-        (uint16_t)parser->buf[4] | ((uint16_t)parser->buf[5] << 8);
+        (uint16_t)(parser->buf[4] | ((uint16_t)parser->buf[5] << 8));
     (void)memcpy(&yaw, &parser->buf[6], sizeof(yaw));
     parser->data.ring_yaw_deg = yaw;
     parser->data.ring_updated = 1U;
@@ -187,12 +187,15 @@ void Vision_Init(UART_HandleTypeDef *huart)
   (void)memset(&vision_parser, 0, sizeof(vision_parser));
 }
 
-void Vision_OnRxByte(uint8_t byte)
+uint8_t Vision_OnRxByte(uint8_t byte)
 {
   uint32_t now = HAL_GetTick();
+  uint8_t consumed;
   taskENTER_CRITICAL();
-  (void)Vision_FeedByte(&vision_parser, byte, now);
+  consumed = Vision_FeedByte(&vision_parser, byte, now);
+  consumed = ((consumed != 0U) || (vision_parser.idx != 0U)) ? 1U : 0U;
   taskEXIT_CRITICAL();
+  return consumed;
 }
 
 void Vision_OnRxError(void)
@@ -200,6 +203,9 @@ void Vision_OnRxError(void)
   taskENTER_CRITICAL();
   Vision_ParserReset(&vision_parser);
   vision_parser.data.mat_updated = 0U;
+  vision_parser.data.ring_updated = 0U;
+  vision_parser.data.turntable_updated = 0U;
+  vision_parser.data.rx_error_count++;
   taskEXIT_CRITICAL();
 }
 
@@ -266,12 +272,16 @@ HAL_StatusTypeDef Vision_SendCmd(uint8_t cmd)
   frame[1] = cmd;
   frame[2] = VISION_TX_TAIL;
   status = Vision_TransmitLocked(frame, sizeof(frame));
-  if (cmd == VISION_CMD_MATERIAL_COLOR)
+  if (cmd == VISION_CMD_MATERIAL_COLOR || cmd == VISION_CMD_MATERIAL_ALIGN ||
+      cmd == VISION_CMD_RING_EMPTY || cmd == VISION_CMD_RING_STACK ||
+      cmd == VISION_CMD_IDLE)
   {
-    /* Each 0x02 starts a new motion/settle cycle. Discard old and split replies. */
+    /* No partial frame or ready bit may survive a detector change. */
     taskENTER_CRITICAL();
     Vision_ParserReset(&vision_parser);
     vision_parser.data.mat_updated = 0U;
+    vision_parser.data.ring_updated = 0U;
+    vision_parser.data.turntable_updated = 0U;
     taskEXIT_CRITICAL();
   }
   return status;

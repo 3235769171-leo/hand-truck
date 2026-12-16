@@ -6,10 +6,10 @@
 
 typedef enum
 {
-  MOTOR_ID_1 = 1U, /* Rear-left wheel. */
-  MOTOR_ID_2,      /* Rear-right wheel. */
-  MOTOR_ID_3,      /* Front-right wheel. */
-  MOTOR_ID_4,      /* Front-left wheel. */
+  MOTOR_ID_1 = 1U, /* Front-left wheel. */
+  MOTOR_ID_2,      /* Rear-left wheel. */
+  MOTOR_ID_3,      /* Rear-right wheel. */
+  MOTOR_ID_4,      /* Front-right wheel. */
   MOTOR_ID_5,
   MOTOR_ID_6,
   MOTOR_ID_7

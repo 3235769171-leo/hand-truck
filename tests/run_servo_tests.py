@@ -35,6 +35,8 @@ static struct { uint32_t CFGR; } rcc;
 #define RCC (&rcc)
 static int htim4;
 static uint32_t prescaler, period, pwm, tick, overrun, start_failure;
+static uint32_t hold_after;
+void Servo1_RequestHold(void);
 static uint32_t samples[1000], times[1000], count, notifications, takes;
 static jmp_buf done;
 static void (*request_position)(void);
@@ -56,7 +58,7 @@ static int xTaskCreate(void (*fn)(void *), const char *n, unsigned stack,
   *handle=(void*)1; return pdPASS; }
 static TickType_t xTaskGetTickCount(void) { return tick; }
 static void vTaskDelayUntil(TickType_t *last, TickType_t period_ms)
-{ *last+=period_ms; tick=*last+overrun; overrun=0; }
+{ *last+=period_ms; tick=*last+overrun; overrun=0; if(hold_after && count>=hold_after) Servo1_RequestHold(); }
 static void vTaskDelay(TickType_t delay) { tick+=delay; }
 static unsigned ulTaskNotifyTake(unsigned clear, TickType_t timeout)
 {
@@ -143,6 +145,13 @@ int main(void) {
   assert(pwm==841 && count==0 && notifications==3);
   RunRequest(Servo1_RequestRight12);
   assert(pwm==1588 && count>1 && notifications==4);
+  assert(Servo1_LastMoveOK());
+  hold_after=6;
+  RunRequest(Servo1_RequestLeft90);
+  assert(!Servo1_LastMoveOK() && count==6 && pwm>841 && pwm<1588);
+  hold_after=0;
+  RunRequest(Servo1_RequestLeft90);
+  assert(Servo1_LastMoveOK() && pwm==841);
   puts("Servo tests passed: +12 trapezoidal move, -90 target, bounds, timing and busy requests");
   return 0;
 }

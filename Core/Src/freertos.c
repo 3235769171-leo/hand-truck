@@ -285,9 +285,12 @@ static void StartLubanCatRxTask(void *argument)
     if (xQueueReceive(lubanCatRxQueue, &character, pdMS_TO_TICKS(20U)) == pdPASS)
     {
       if (lubanCatRxLost != 0U) { continue; }
-      if (state != LUBANCAT_IN_PAYLOAD)
+      /* A binary X/Y or float payload can contain AA 55. Do not reinterpret
+       * those bytes as the start of a text QR message. */
+      if ((state != LUBANCAT_IN_PAYLOAD) && Vision_OnRxByte(character))
       {
-        Vision_OnRxByte(character);
+        state = LUBANCAT_WAIT_HEADER_AA;
+        continue;
       }
       if (state == LUBANCAT_WAIT_HEADER_AA)
       {

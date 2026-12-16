@@ -155,6 +155,13 @@ MechStatus_t Mech_MoveToSafe(MechController_t *ctrl, const MechPose_t *target,
 MechStatus_t Mech_TeachLiftDrop(MechController_t *ctrl,
                                 const volatile uint8_t *stop_requested,
                                 float *drop_mm);
+/* Hold-to-lower uses the actual encoder distance from the top. The caller
+ * supplies a fresh stop latch for each press. Release stops even on re-press. */
+typedef void (*MechDropReport_t)(float down_mm);
+MechStatus_t Mech_JogLiftDown(MechController_t *ctrl,
+                              const volatile uint8_t *stop_requested,
+                              float *drop_mm, MechDropReport_t report);
+MechStatus_t Mech_RoughVertical(MechController_t *ctrl, float target_mm, float measured_mm);
 MechStatus_t Mech_EmergencyStop(MechController_t *ctrl);
 
 #endif /* __MECH_CONTROL_H */
